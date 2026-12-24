@@ -91,6 +91,12 @@ impl LoopbackTimeline {
         }
     }
 
+    /// The time of the first sample. It moves forward by the time that the computer
+    /// slept, because nothing is recorded then.
+    pub(crate) fn origin(&self) -> Instant {
+        self.origin
+    }
+
     /// A second timeline on the same clock, for another device. It continues after
     /// `written` samples, so both can be summed sample by sample.
     pub(crate) fn fork_at(&self, written: u64) -> Self {

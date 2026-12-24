@@ -24,8 +24,16 @@ const STABLE: Duration = Duration::from_secs(2);
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const SLOWEST_RETRY: Duration = Duration::from_secs(1);
 
-/// An open call that takes longer hangs inside Windows, and a new one may work.
+/// An open call that takes longer hangs inside Windows, and a new one may work. A
+/// Bluetooth output normally needs less than a second. The later limit is longer, for
+/// a slow device when no other one works.
+const FIRST_HANGS: Duration = Duration::from_secs(2);
 const HANGS: Duration = Duration::from_secs(4);
+
+/// After this many failures another output stands in for the wanted one. A Bluetooth
+/// headset needs a moment to settle, and another output may play nothing. The attempts
+/// take about two seconds, and so does one that hangs.
+pub(crate) const PATIENCE: u32 = 4;
 const DEVICE_CHECK: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,9 +152,15 @@ impl Recovery {
             self.phase = Phase::Lost;
             return Some(Step::GiveUp);
         }
+        let hangs = if self.failures < PATIENCE {
+            FIRST_HANGS
+        } else {
+            HANGS
+        };
         if self.phase == Phase::Opening
-            && now.saturating_duration_since(self.opening_since) >= HANGS
+            && now.saturating_duration_since(self.opening_since) >= hangs
         {
+            self.failures = self.failures.max(PATIENCE - 1);
             self.retry_later(now);
         }
         match self.phase {

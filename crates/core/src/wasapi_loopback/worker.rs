@@ -10,8 +10,10 @@
 use super::engine::{LoopbackEngine, LoopbackEvent, Notice};
 use super::lane::{Role, StreamId};
 use super::recovery::{OpenError, Phase};
+use crate::background_open::{BackgroundOpen, ThreadLimit};
 use crate::system_audio_backend::AudioSink;
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -23,8 +25,7 @@ const PUMP_TICK: Duration = Duration::from_millis(20);
 /// says nothing to a stream when another device becomes the default.
 const ROUTE_CHECK: Duration = Duration::from_millis(250);
 
-/// So many threads can hang inside Windows. Then no more are started.
-const MOST_OPENERS: usize = 16;
+const DEVICE_QUESTION: Duration = Duration::from_secs(1);
 
 /// Opens one loopback stream. The tests use a source with no audio hardware.
 pub(crate) trait LoopbackSource: Send + 'static {
@@ -40,6 +41,11 @@ pub(crate) trait LoopbackSource: Send + 'static {
         failures: u32,
         events: Sender<LoopbackEvent>,
     ) -> Result<(Self::Stream, String), OpenError>;
+
+    /// A name for the output to follow, which is another one after a change.
+    fn followed(&mut self) -> Option<String> {
+        None
+    }
 
     /// Whether `stream` still captures the output to follow.
     fn is_current(&mut self, stream: &mut Self::Stream) -> bool;
@@ -58,6 +64,7 @@ pub(crate) enum MissingDevice {
 #[derive(Debug)]
 pub(crate) struct LoopbackCapture {
     shared: Arc<Shared>,
+    started_at: Instant,
     pump: Option<JoinHandle<()>>,
 }
 
@@ -65,6 +72,7 @@ pub(crate) struct LoopbackCapture {
 struct Shared {
     stop: AtomicBool,
     device: Mutex<Option<String>>,
+    origin: Mutex<Option<Instant>>,
 }
 
 impl LoopbackCapture {
@@ -88,9 +96,8 @@ impl LoopbackCapture {
             events,
             new_events,
             source,
-            default: None,
-            communications: None,
-            threads: Arc::new(()),
+            default: RoleOpener::new(),
+            communications: RoleOpener::new(),
             starting: true,
             shared: Arc::clone(&shared),
         };
@@ -100,6 +107,7 @@ impl LoopbackCapture {
 
         let capture = Self {
             shared,
+            started_at: origin,
             pump: Some(pump),
         };
         match startup.recv() {
@@ -113,6 +121,11 @@ impl LoopbackCapture {
     /// A device that cannot be recorded does not count, because it is tried again.
     pub(crate) fn is_lost(&self) -> bool {
         self.pump.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// The time of the first sample. It moves by the time that the computer slept.
+    pub(crate) fn origin(&self) -> Instant {
+        self.shared.origin().unwrap_or(self.started_at)
     }
 
     /// The output device in use now, or `None` while Windows has none.
@@ -137,6 +150,10 @@ impl Shared {
     fn device(&self) -> std::sync::MutexGuard<'_, Option<String>> {
         self.device.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn origin(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.origin.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 struct Pump<F> {
@@ -144,10 +161,9 @@ struct Pump<F> {
     events: Receiver<LoopbackEvent>,
     new_events: Sender<LoopbackEvent>,
     source: F,
-    default: Option<Opener>,
-    communications: Option<Opener>,
-    /// Each opener thread has a copy, so this counts them.
-    threads: Arc<()>,
+    /// Apart, so that one dead device does not stop the other role.
+    default: RoleOpener,
+    communications: RoleOpener,
     starting: bool,
     shared: Arc<Shared>,
 }
@@ -193,7 +209,12 @@ impl<S: LoopbackSource, F: Fn(Role) -> S> Pump<F> {
         for stream in self.engine.tick(now) {
             self.open(stream);
         }
-        for opener in [&self.default, &self.communications].into_iter().flatten() {
+        self.default
+            .look_for_a_new_device(now, || (self.source)(Role::Default));
+        self.communications
+            .look_for_a_new_device(now, || (self.source)(Role::Communications));
+        let openers = [&self.default.current, &self.communications.current];
+        for opener in openers.into_iter().flatten() {
             if opener.thread.is_finished() && self.engine.is_running(opener.stream) {
                 let stream = opener.stream;
                 let reason = "the capture thread stopped".into();
@@ -202,25 +223,27 @@ impl<S: LoopbackSource, F: Fn(Role) -> S> Pump<F> {
             }
         }
         *self.shared.device() = self.engine.device();
+        *self.shared.origin() = Some(self.engine.origin());
     }
 
     /// Replaces the opener of this role. The old one closes its stream then.
     fn open(&mut self, stream: StreamId) {
-        let opener = if Arc::strong_count(&self.threads) > MOST_OPENERS {
-            Err(OpenError::Failed("Windows does not answer".into()))
-        } else {
-            // A start that is refused must say why, so no other device stands in.
-            let failures = self.engine.failures(stream.role);
-            let failures = if self.starting { 0 } else { failures };
-            let source = (self.source)(stream.role);
-            let thread = Arc::clone(&self.threads);
-            Opener::start(source, stream, failures, self.new_events.clone(), thread)
+        let role = match stream.role {
+            Role::Default => &mut self.default,
+            Role::Communications => &mut self.communications,
+        };
+        let opener = match role.limit.permit(Instant::now()) {
+            None => Err(OpenError::Failed("the audio driver does not answer".into())),
+            Some(permit) => {
+                // A start that is refused must say why, so no other device stands in.
+                let failures = self.engine.failures(stream.role);
+                let failures = if self.starting { 0 } else { failures };
+                let source = (self.source)(stream.role);
+                Opener::start(source, stream, failures, self.new_events.clone(), permit)
+            }
         };
         match opener {
-            Ok(opener) => match stream.role {
-                Role::Default => self.default = Some(opener),
-                Role::Communications => self.communications = Some(opener),
-            },
+            Ok(opener) => role.current = Some(opener),
             Err(error) => {
                 let event = LoopbackEvent::OpenFailed { stream, error };
                 self.engine.handle(event, Instant::now());
@@ -243,6 +266,48 @@ impl<S: LoopbackSource, F: Fn(Role) -> S> Pump<F> {
     }
 }
 
+/// What the pump keeps for one role.
+struct RoleOpener {
+    current: Option<Opener>,
+    limit: ThreadLimit,
+    asking: BackgroundOpen<Option<String>>,
+    followed: Option<String>,
+}
+
+impl RoleOpener {
+    fn new() -> Self {
+        Self {
+            current: None,
+            limit: ThreadLimit::new(),
+            asking: BackgroundOpen::new(),
+            followed: None,
+        }
+    }
+
+    /// While all threads hang in a dead device, attempts are rare. Another device must
+    /// not wait for that.
+    fn look_for_a_new_device<S: LoopbackSource>(
+        &mut self,
+        now: Instant,
+        source: impl FnOnce() -> S,
+    ) {
+        if !self.limit.is_full() {
+            self.followed = None;
+            return;
+        }
+        let answer = self.asking.poll(now, Some(DEVICE_QUESTION), |_| {
+            let mut source = source();
+            move || Ok(source.followed())
+        });
+        if let Some(Ok(Some(followed))) = answer {
+            let before = self.followed.replace(followed);
+            if before.is_some_and(|before| self.followed != Some(before)) {
+                self.limit.forgive();
+            }
+        }
+    }
+}
+
 /// The thread of one stream. Drop it to close the stream.
 struct Opener {
     stream: StreamId,
@@ -256,12 +321,18 @@ impl Opener {
         stream: StreamId,
         failures: u32,
         events: Sender<LoopbackEvent>,
-        counted: Arc<()>,
+        permit: Arc<()>,
     ) -> Result<Self, OpenError> {
         let (in_use, closing) = bounded(0);
         let thread = spawn("minutes-loopback-open", move || {
-            let _counted = counted;
-            let mut capture = match source.open(stream, failures, events.clone()) {
+            let _permit = permit;
+            // cpal panics when a driver does not answer as it should.
+            let open = AssertUnwindSafe(|| source.open(stream, failures, events.clone()));
+            let opened = catch_unwind(open).unwrap_or_else(|_| {
+                let reason = "the audio driver failed unexpectedly";
+                Err(OpenError::Failed(reason.into()))
+            });
+            let mut capture = match opened {
                 Ok((capture, device)) => {
                     let _ = events.send(LoopbackEvent::Opened { stream, device });
                     capture

@@ -511,6 +511,36 @@ fn a_device_that_works_again_is_heard_soon_no_matter_how_long_it_failed() {
 }
 
 #[test]
+fn a_device_that_stands_in_is_not_said_to_be_the_followed_one() {
+    let mut session = Session::running();
+    session.fail(default(1));
+    session.idle(TICK_MS);
+    let stream = session.last_open(Role::Default);
+    session.send(LoopbackEvent::StandsIn { stream });
+    session.open(stream, "Monitor");
+    session.play(stream, 3_000, 0.5);
+    session.fail(stream);
+    session.idle(TICK_MS);
+    let last = session.last_open(Role::Default);
+    session.open(last, "Speakers");
+    let device = |name: &str| name.to_string();
+    assert_eq!(
+        session.notices,
+        vec![
+            Notice::Interrupted {
+                reason: "default output changed".into()
+            },
+            Notice::StandIn {
+                device: device("Monitor")
+            },
+            Notice::Following {
+                device: device("Speakers")
+            },
+        ]
+    );
+}
+
+#[test]
 fn only_overruns_that_lost_audio_are_counted() {
     let mut session = Session::running();
     let overrun = |session: &mut Session, stream| {

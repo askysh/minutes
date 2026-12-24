@@ -9,7 +9,8 @@ use std::time::Instant;
 
 #[cfg(feature = "streaming")]
 use crate::microphone_recovery::{
-    drop_in_background, stand_in, MicrophoneRecovery, MicrophoneSource,
+    drop_in_background, stand_in, Microphone, MicrophoneRecovery, MicrophoneSource, NO_FIRST_AUDIO,
+    PATIENCE,
 };
 #[cfg(feature = "streaming")]
 use crate::streaming::{AudioChunk, AudioStream};
@@ -1724,8 +1725,12 @@ impl DualSourceSlots {
             }
         }
         let slot = dual_source_slot_for_chunk(self.slot_base, &chunk) + self.voice_delay;
-        self.next_slot.get_or_insert(slot);
-        self.voice.insert(slot, chunk.samples);
+        if slot >= *self.next_slot.get_or_insert(slot) {
+            self.voice.insert(slot, chunk.samples);
+        } else {
+            // A new microphone also has some audio from before it was taken.
+            self.voice.last = self.voice.last.max(Some(slot));
+        }
     }
 
     fn queue_system(&mut self, chunk: AudioChunk) {
@@ -1775,8 +1780,9 @@ impl DualSourceSlots {
         self.voice.last.max(self.system.last)
     }
 
-    /// Where a microphone joins the call side, which has counted since `origin`. The
-    /// call side does not count the time that the computer slept, and the clock does.
+    /// Where a microphone joins the call side. The origin already leaves out the time
+    /// that the computer slept. If that is ever wrong, a place near the end is better
+    /// than hours of silence.
     fn join_slot(&self, by_clock: u64) -> u64 {
         const AWAKE: u64 = 90;
         match self.system.last {
@@ -1839,10 +1845,8 @@ impl DualSourceSlots {
 #[cfg(feature = "streaming")]
 const MICROPHONE_START_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// The age of a chunk's first sample when the chunk is complete: the chunk itself
-/// and one device packet.
 #[cfg(feature = "streaming")]
-const CHUNK_AGE: std::time::Duration = std::time::Duration::from_millis(110);
+use crate::microphone_clock::CHUNK_AGE;
 
 /// When the first sample in `voice` was captured. It leaves the sample in the
 /// channel. `None` if none came within `limit`, or if `give_up` says so.
@@ -1927,13 +1931,22 @@ impl CallMicrophones {
     }
 }
 
-/// The microphones that work now, with their names.
+/// The description of a device. cpal panics when a driver does not answer as it
+/// should, and one bad device must not hide the others.
+#[cfg(feature = "streaming")]
+pub(crate) fn describe(device: &cpal::Device) -> Option<cpal::DeviceDescription> {
+    use cpal::traits::DeviceTrait;
+    let ask = std::panic::AssertUnwindSafe(|| device.description().ok());
+    std::panic::catch_unwind(ask).ok()?
+}
+
+/// The microphones that work now, with their names. None of them is opened.
 #[cfg(feature = "streaming")]
 fn microphones() -> impl Iterator<Item = (cpal::Device, String)> {
-    use cpal::traits::{DeviceTrait, HostTrait};
+    use cpal::traits::HostTrait;
     let devices = cached_default_host().devices().into_iter().flatten();
     devices.filter_map(|device| {
-        let description = device.description().ok()?;
+        let description = describe(&device)?;
         let is_input = description.direction() == cpal::DeviceDirection::Input;
         is_input.then(|| (device, description.name().to_string()))
     })
@@ -1949,14 +1962,14 @@ impl MicrophoneSource for CallMicrophones {
     }
 
     fn open(&self, attempt: u32, origin: Instant) -> Result<AudioStream, CaptureError> {
-        const PATIENCE: u32 = 2;
         let other = stand_in(attempt, PATIENCE).and_then(|index| self.other_device(index));
         let device = other
             .or_else(|| self.wanted_device())
             .ok_or(CaptureError::DeviceNotFound)?;
         let stream = AudioStream::start_on_clock(&device, Some(origin))?;
         let give_up = || self.stop.load(Ordering::Relaxed) || stream.has_error();
-        first_sample_time(&stream.receiver, MICROPHONE_START_LIMIT, give_up).ok_or_else(|| {
+        // A slow headset gets much time, because the next attempt does not wait for it.
+        first_sample_time(&stream.receiver, NO_FIRST_AUDIO, give_up).ok_or_else(|| {
             let message = format!("the microphone \"{}\" sent no audio", stream.device_name);
             CaptureError::Io(std::io::Error::other(message))
         })?;
@@ -2064,7 +2077,11 @@ fn record_to_wav_dual_source(
                 "The microphone is slow to start. The call side is recorded already, and the microphone joins at the right time.",
             );
         }
-        system_origin = first.unwrap_or_else(Instant::now);
+        // The clock of the microphone knows it better than the arrival of the chunk.
+        let began = voice_stream.as_ref().and_then(Microphone::first_audio);
+        system_origin = first
+            .map(|arrived| began.unwrap_or(arrived))
+            .unwrap_or_else(Instant::now);
         slots.clock_origin = Some(system_origin);
         system_backend.start_at(system_tx, system_origin)?
     } else {
@@ -2161,6 +2178,8 @@ fn record_to_wav_dual_source(
         if on_clock {
             // One side can fail while the other works. The side that works does not
             // notice, and the other one is opened again.
+            let origin = system_stream.as_ref().and_then(|stream| stream.origin());
+            system_origin = origin.unwrap_or(system_origin);
             let changed = microphone.poll(&mut voice_stream, system_origin, Instant::now());
             if let Some(retired) = changed {
                 let origin = voice_stream.as_ref().map(|_| system_origin);
@@ -6005,3 +6024,7 @@ mod stem_content_tests {
         assert!(!at.looks_zero_stuffed());
     }
 }
+
+#[cfg(all(test, feature = "streaming"))]
+#[path = "capture_headset_review_tests.rs"]
+mod headset_review_tests;

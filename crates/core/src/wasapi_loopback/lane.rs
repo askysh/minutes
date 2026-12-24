@@ -33,6 +33,8 @@ pub(crate) struct Lane {
     pub device: Option<String>,
     pub last_failure: String,
     last_running: Instant,
+    /// The stream that records another device than the wanted one.
+    pub stand_in: Option<u64>,
     /// Windows said that audio is missing before the next packet.
     overrun: bool,
 }
@@ -47,6 +49,7 @@ impl Lane {
             device: None,
             last_failure: "the output device did not respond".into(),
             last_running: now,
+            stand_in: None,
             overrun: false,
         }
     }

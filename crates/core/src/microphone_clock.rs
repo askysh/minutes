@@ -23,11 +23,25 @@ const LATE: Duration = Duration::from_millis(250);
 /// No device buffer holds this much, so a longer break is lost audio.
 const BREAK: Duration = Duration::from_millis(400);
 
+/// A break this long inside the first chunk is not jitter. A headset can stall while it
+/// switches to hands-free mode.
+const EARLY_BREAK: Duration = Duration::from_millis(100);
+const FIRST_CHUNK: i64 = SAMPLES_PER_SECOND / 10;
+
 /// The computer slept. The call side does not count that time either.
 const ASLEEP: Duration = Duration::from_secs(10);
 
 /// Below this level nobody speaks. It is about -54 dBFS.
 const SILENT: f32 = 0.002;
+
+/// The age of a chunk's first sample when the chunk is complete: the chunk itself
+/// and one device packet.
+pub(crate) const CHUNK_AGE: Duration = Duration::from_millis(110);
+
+/// When chunk `index` was complete on the clock, if chunk zero began at `origin`.
+pub(crate) fn chunk_time(origin: Instant, index: u64) -> Instant {
+    origin + Duration::from_millis(index * 100) + CHUNK_AGE
+}
 
 pub(crate) struct MicrophoneClock {
     /// The first sample goes to its place in a chunk that begins a whole number of
@@ -40,6 +54,8 @@ pub(crate) struct MicrophoneClock {
     behind: VecDeque<(Instant, i64)>,
     /// The usual level of the last second.
     level: f32,
+    /// The audio stalled at the very beginning.
+    stalled_early: bool,
 }
 
 impl MicrophoneClock {
@@ -50,6 +66,7 @@ impl MicrophoneClock {
             written: 0,
             behind: VecDeque::with_capacity(64),
             level: 0.0,
+            stalled_early: false,
         }
     }
 
@@ -76,7 +93,10 @@ impl MicrophoneClock {
 
         let clock = now.saturating_duration_since(origin).as_micros() as i64;
         let behind = clock * SAMPLES_PER_SECOND / 1_000_000 - self.written - count;
-        let quiet = self.is_quiet(samples);
+        // Nobody waits for a pause in the first second. All that follows would be early.
+        self.stalled_early |= pause >= EARLY_BREAK && self.written < FIRST_CHUNK;
+        self.stalled_early &= self.written < SAMPLES_PER_SECOND;
+        let quiet = self.is_quiet(samples) || self.stalled_early;
         let missing = if (BREAK..ASLEEP).contains(&pause) {
             behind
         } else {
@@ -89,6 +109,12 @@ impl MicrophoneClock {
         }
         self.written += insert + count;
         insert as usize
+    }
+
+    /// The time of the first sample of the first chunk. The arrival of a chunk says
+    /// less, because the audio can stall inside it.
+    pub(crate) fn origin(&self) -> Option<Instant> {
+        self.running.map(|(origin, _)| origin)
     }
 
     /// The part of the delay that every callback of the last moments had. A burst

@@ -255,6 +255,11 @@ pub trait SystemAudioBackend {
 pub(crate) trait SystemAudioStreamHandle: Send {
     fn has_error(&self) -> bool;
     fn route(&self) -> RouteDescription;
+    /// The time of the first sample, for a source that is placed by the clock. It
+    /// moves when the computer slept.
+    fn origin(&self) -> Option<std::time::Instant> {
+        None
+    }
 }
 
 pub struct StreamHandle {
@@ -274,6 +279,10 @@ impl StreamHandle {
 
     pub fn route(&self) -> RouteDescription {
         self.inner.route()
+    }
+
+    pub(crate) fn origin(&self) -> Option<std::time::Instant> {
+        self.inner.origin()
     }
 }
 
@@ -396,6 +405,10 @@ impl SystemAudioStreamHandle for crate::wasapi_loopback::LoopbackCapture {
 
     fn route(&self) -> RouteDescription {
         wasapi_loopback_route(self.device().as_deref())
+    }
+
+    fn origin(&self) -> Option<std::time::Instant> {
+        Some(self.origin())
     }
 }
 
