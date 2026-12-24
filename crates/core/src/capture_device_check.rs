@@ -135,7 +135,8 @@ struct Call {
 }
 
 impl Call {
-    fn start(stop: &Arc<AtomicBool>) -> Result<Self, CaptureError> {
+    /// `play` starts the sound that stands for the other person.
+    fn start(stop: &Arc<AtomicBool>, play: impl FnOnce()) -> Result<Self, CaptureError> {
         let mut config = Config::default();
         config.recording.sources = Some(crate::config::SourcesConfig {
             voice: Some("default".into()),
@@ -150,6 +151,12 @@ impl Call {
         }
         let origin = Instant::now();
         let voice = AudioStream::start(None)?;
+        let limit = Duration::from_secs(20);
+        first_sample_time(&voice.receiver, limit, || voice.has_error());
+        println!(
+            "The microphone sent its first audio after {} ms.",
+            origin.elapsed().as_millis()
+        );
         let start = |first: bool| -> Result<CallSide, CaptureError> {
             let output = plan.output();
             let mut backend = crate::system_audio_backend::system_audio_backend_for_config(
@@ -165,12 +172,18 @@ impl Call {
             Ok(CallSide::new(stream, chunks, &plan, output))
         };
         let (opening, call) = (Instant::now(), start(true)?);
-        while call.chunks.is_empty() && opening.elapsed() < Duration::from_secs(20) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let quiet = Duration::from_secs(4);
+        let early = first_sample_time(&call.chunks, quiet, || call.has_error());
+        play();
+        first_sample_time(&call.chunks, limit, || call.has_error());
         println!(
-            "The call side sent its first audio after {} ms.",
-            opening.elapsed().as_millis()
+            "The call side sent its first audio after {} ms{}.",
+            opening.elapsed().as_millis(),
+            if early.is_some() {
+                ""
+            } else {
+                ". It waited until something played"
+            }
         );
         let untouched = start(false)?;
         let microphones = CallMicrophones {
@@ -191,7 +204,7 @@ impl Call {
             microphone: MicrophoneRecovery::new(microphones, Instant::now()),
             call_recovery: MicrophoneRecovery::new(source, Instant::now()),
             slots: DualSourceSlots {
-                by_time: true,
+                by_time: Some(Instant::now()),
                 ..Default::default()
             },
             origin,
@@ -263,12 +276,17 @@ pub fn play(path: &Path) -> std::io::Result<std::process::Child> {
         .spawn()
 }
 
-/// Three rounds with a headset. `confirmed` gets a message each time that the person
-/// has finished a round. Returns whether all of it was right.
-pub fn with_a_headset(call: bool, confirmed: &mpsc::Receiver<()>) -> Result<bool, CaptureError> {
+/// Three rounds with a headset. `play` starts the sound of a call. `confirmed` gets a
+/// message each time that the person has finished a round. Returns whether all of it was
+/// right.
+pub fn with_a_headset(
+    call: bool,
+    play: impl FnOnce(),
+    confirmed: &mpsc::Receiver<()>,
+) -> Result<bool, CaptureError> {
     let stop = Arc::new(AtomicBool::new(false));
     let rig: Box<dyn Rig> = if call {
-        Box::new(Call::start(&stop)?)
+        Box::new(Call::start(&stop, play)?)
     } else {
         Box::new(InPerson::start(None, &stop)?)
     };

@@ -25,7 +25,8 @@ it to see whether the call side works. Some terminal apps get no question, and t
 call side has only zeros. In that case open System Settings > Privacy & Security >
 Screen & System Audio Recording, add the app under \"System Audio Recording Only\", and
 start the app again.
-A soft tone plays during the check. It stands for the other person in the call.
+Stop all other sound first. After some seconds a soft tone plays until the end of the
+check. It stands for the other person in the call.
 ";
 
 fn main() -> ExitCode {
@@ -53,11 +54,12 @@ fn main() -> ExitCode {
         "test-headset" => device_check::with_a_test_headset(),
         kind => {
             let call = kind == "call";
-            let _tone = call.then(|| {
+            if call {
                 println!("{CALL}");
-                Tone::play(folder.path())
-            });
-            device_check::with_a_headset(call, &return_key())
+            }
+            let mut tone = None;
+            let play = || tone = Some(Tone::play(folder.path()));
+            device_check::with_a_headset(call, play, &return_key())
         }
     };
     match result {
