@@ -258,6 +258,7 @@ mod background_open;
 #[cfg(feature = "streaming")]
 mod microphone_clock;
 mod microphone_recovery;
+mod stream_pace;
 #[cfg(feature = "streaming")]
 pub mod streaming;
 #[cfg(feature = "streaming")]

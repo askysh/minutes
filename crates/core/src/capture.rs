@@ -13,6 +13,7 @@ use crate::microphone_recovery::{
     stand_in, Microphone, MicrophoneRecovery, MicrophoneSource, Side, BREAK, NO_FIRST_AUDIO,
     PATIENCE,
 };
+use crate::stream_pace::Pace;
 #[cfg(feature = "streaming")]
 use crate::streaming::{AudioChunk, AudioStream};
 #[cfg(feature = "streaming")]
@@ -970,57 +971,150 @@ pub fn should_bypass_preflight_block_for_native_call_capture(
 /// callback or grow memory without a bound. Exhaustion stops capture visibly.
 const CAPTURE_WRITE_QUEUE_SAMPLES: usize = 160_000;
 
+/// Less than this is the jitter of a stream, and not lost audio.
+const LOST: f64 = 0.05;
+
+/// The silences between two reads of the writer, with much to spare.
+const CAPTURE_WRITE_QUEUE_SILENCES: usize = 256;
+
 struct CaptureWriteQueue {
     samples: crossbeam_queue::ArrayQueue<f32>,
+    /// Each silence: how many samples go before it, and its length.
+    silences: crossbeam_queue::ArrayQueue<(u64, u64)>,
+    /// The samples from this number on wait, see `stream_pace`.
+    wait_from: std::sync::atomic::AtomicU64,
     finished: AtomicBool,
     overrun: AtomicBool,
     started: Instant,
-    /// The time up to which the recording has audio, in samples after `started`.
-    recorded_until: std::sync::atomic::AtomicU64,
+    count: std::sync::Mutex<CaptureCount>,
+}
+
+/// What went into the queue until now. The clock says where a stream goes on after a
+/// pause.
+#[derive(Default)]
+struct CaptureCount {
+    samples: u64,
+    silence: u64,
+    pace: Pace,
+    /// The next audio is from a new stream, or it comes after a silence.
+    joins: bool,
+    checked: f64,
+    slept: f64,
+}
+
+impl CaptureCount {
+    /// Seconds since `started`, without the time that the computer slept.
+    fn time(&mut self, started: Instant, now: Instant) -> f64 {
+        const ASLEEP: f64 = 9.0;
+        let time = now.saturating_duration_since(started).as_secs_f64() - self.slept;
+        let passed = time - self.checked;
+        if passed >= ASLEEP {
+            self.slept += passed;
+            return self.checked;
+        }
+        self.checked = self.checked.max(time);
+        time
+    }
+
+    fn length(&self) -> f64 {
+        (self.samples + self.silence) as f64 / 16_000.0
+    }
 }
 
 impl CaptureWriteQueue {
     fn new(capacity: usize) -> Self {
         Self {
             samples: crossbeam_queue::ArrayQueue::new(capacity),
+            silences: crossbeam_queue::ArrayQueue::new(CAPTURE_WRITE_QUEUE_SILENCES),
+            wait_from: std::sync::atomic::AtomicU64::new(u64::MAX),
             finished: AtomicBool::new(false),
             overrun: AtomicBool::new(false),
             started: Instant::now(),
-            recorded_until: std::sync::atomic::AtomicU64::new(0),
+            count: std::sync::Mutex::default(),
         }
-    }
-
-    /// Time as a number of samples.
-    fn clock(&self, now: Instant) -> u64 {
-        now.saturating_duration_since(self.started).as_micros() as u64 * 16 / 1_000
     }
 
     /// Records audio that arrived now. Silence takes the place of the time that is lost
     /// when a microphone `joins`, or when it had stopped for a while.
     fn push_packet(&self, samples: &[f32], joins: bool, now: Instant) {
-        let now = self.clock(now);
-        let last = self.recorded_until.swap(now, Ordering::Relaxed);
-        let silent = now.saturating_sub(last + samples.len() as u64);
-        let stopped = last != 0 && silent >= BREAK.as_millis() as u64 * 16;
-        if joins || stopped {
-            self.push_silence(silent);
+        // The gates let one stream in at a time, so this lock is free. The callback of a
+        // device must not wait in any case.
+        let Ok(mut count) = self.count.try_lock() else {
+            return;
+        };
+        let now = count.time(self.started, now);
+        let paused = count.pace.paused(now, samples.len() as f64 / 16_000.0);
+        count.joins |= joins;
+        if paused || (count.joins && !count.pace.is_waiting()) {
+            self.end_wait(&mut count, now);
+            count.joins |= joins;
+            count.pace.wait(now);
+            self.wait_from.store(count.samples, Ordering::Release);
         }
         self.push_samples(samples);
-    }
-
-    /// Records silence up to `until`, while no microphone works.
-    fn fill_until(&self, until: Instant) {
-        let until = self.clock(until);
-        let last = self.recorded_until.fetch_max(until, Ordering::Relaxed);
-        self.push_silence(until.saturating_sub(last));
-    }
-
-    fn push_silence(&self, samples: u64) {
-        // `fill_until` runs many times per second, so this is a computer that slept.
-        const ASLEEP: u64 = 16_000 * 9;
-        if samples < ASLEEP {
-            (0..samples).for_each(|_| self.push_samples(&[0.0]));
+        count.samples += samples.len() as u64;
+        let length = count.length();
+        count.pace.hear(now, length);
+        if count.pace.is_settled(now) {
+            self.end_wait(&mut count, now);
         }
+    }
+
+    /// Puts the silence in its place before the audio that waited for it.
+    fn end_wait(&self, count: &mut CaptureCount, now: f64) {
+        let Some(offset) = count.pace.settle() else {
+            return;
+        };
+        let lost = offset - count.pace.offset().unwrap_or(offset);
+        let lost = match std::mem::take(&mut count.joins) {
+            true => lost.max(0.0),
+            false if lost >= LOST => lost,
+            false => 0.0,
+        };
+        if lost > 0.0 {
+            self.push_silence(count, self.wait_from.load(Ordering::Relaxed), lost);
+        }
+        count.pace.go_on(offset - lost, now);
+        self.wait_from.store(u64::MAX, Ordering::Release);
+    }
+
+    /// Records silence up to `until`, while no microphone sends audio. `began` is the
+    /// time of the first sample, if there was no audio at all until now.
+    fn fill_until(&self, began: Instant, until: Instant) {
+        let mut count = self.count.lock().unwrap_or_else(|lock| lock.into_inner());
+        let now = count.time(self.started, until);
+        self.end_wait(&mut count, now);
+        if count.pace.offset().is_none() {
+            let began = began.saturating_duration_since(self.started).as_secs_f64();
+            count.pace.go_on(began, now);
+        }
+        let silent = now - count.pace.offset().unwrap_or(now) - count.length();
+        if silent > 0.0 {
+            let place = count.samples;
+            self.push_silence(&mut count, place, silent);
+        }
+        count.joins = true;
+    }
+
+    fn push_silence(&self, count: &mut CaptureCount, place: u64, seconds: f64) {
+        let length = (seconds * 16_000.0) as u64;
+        count.silence += length;
+        if self.silences.push((place, length)).is_err() {
+            self.overrun.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether a microphone sent any audio.
+    fn has_audio(&self) -> bool {
+        let count = self.count.lock().unwrap_or_else(|lock| lock.into_inner());
+        count.samples > 0
+    }
+
+    fn finish(&self) {
+        let mut count = self.count.lock().unwrap_or_else(|lock| lock.into_inner());
+        let now = count.checked;
+        self.end_wait(&mut count, now);
+        self.finished.store(true, Ordering::Release);
     }
 
     fn push_samples(&self, samples: &[f32]) {
@@ -1036,10 +1130,58 @@ impl CaptureWriteQueue {
     }
 }
 
-// CoreAudio driver teardown can block inside AudioOutputUnitStop. Keep the
+/// Takes the audio out of the queue, with each silence in its place.
+struct CaptureReader {
+    queue: Arc<CaptureWriteQueue>,
+    /// The samples that were taken until now.
+    taken: u64,
+    silence: Option<(u64, u64)>,
+}
+
+impl CaptureReader {
+    fn new(queue: Arc<CaptureWriteQueue>) -> Self {
+        Self {
+            queue,
+            taken: 0,
+            silence: None,
+        }
+    }
+
+    /// Fills the start of `batch`, and returns how much of it.
+    fn take(&mut self, batch: &mut [f32]) -> usize {
+        // The order matters: what is in the queue now was there before a later wait.
+        let end = self.taken + self.queue.samples.len() as u64;
+        let end = match self.queue.finished.load(Ordering::Acquire) {
+            true => end,
+            false => end.min(self.queue.wait_from.load(Ordering::Acquire)),
+        };
+        let mut count = 0;
+        while count < batch.len() {
+            self.silence = self.silence.or_else(|| self.queue.silences.pop());
+            if let Some((place, length)) = self.silence.filter(|(place, _)| *place <= self.taken) {
+                let part = length.min((batch.len() - count) as u64);
+                batch[count..count + part as usize].fill(0.0);
+                count += part as usize;
+                self.silence = Some((place, length - part)).filter(|(_, left)| *left > 0);
+                continue;
+            }
+            if self.taken >= end {
+                break;
+            }
+            let Some(sample) = self.queue.samples.pop() else {
+                break;
+            };
+            batch[count] = sample;
+            count += 1;
+            self.taken += 1;
+        }
+        count
+    }
+}
+
+// Driver teardown can block, on macOS inside AudioOutputUnitStop. Keep the
 // exact stream on a retiring worker and block another in-process capture until
 // it retires, instead of holding WAV finalization hostage to OS teardown.
-#[cfg(target_os = "macos")]
 static INPUT_SHUTDOWNS: std::sync::LazyLock<Arc<std::sync::atomic::AtomicUsize>> =
     std::sync::LazyLock::new(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
 
@@ -1106,17 +1248,12 @@ impl CaptureWriterPump {
     ) -> Self {
         let queue = Arc::new(CaptureWriteQueue::new(CAPTURE_WRITE_QUEUE_SAMPLES));
         let worker_queue = Arc::clone(&queue);
+        let mut reader = CaptureReader::new(Arc::clone(&queue));
         let thread = std::thread::spawn(move || {
             let mut batch = [0.0_f32; 1600];
             loop {
-                let mut count = 0;
-                while count < batch.len() {
-                    let Some(sample) = worker_queue.samples.pop() else {
-                        break;
-                    };
-                    batch[count] = sample;
-                    count += 1;
-                }
+                let finished = worker_queue.finished.load(Ordering::Acquire);
+                let count = reader.take(&mut batch);
                 if count > 0 {
                     write_capture_samples(
                         &mut writer,
@@ -1134,7 +1271,7 @@ impl CaptureWriterPump {
                             SIDECAR_DROPS.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                } else if worker_queue.finished.load(Ordering::Acquire) {
+                } else if finished {
                     break;
                 } else {
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1159,7 +1296,7 @@ impl CaptureWriterPump {
     }
 
     fn finish_with_timeout(&mut self, timeout: std::time::Duration) -> Result<(), CaptureError> {
-        self.queue.finished.store(true, Ordering::Release);
+        self.queue.finish();
         if let Some(thread) = self.thread.take() {
             let deadline = Instant::now() + timeout;
             while !thread.is_finished() {
@@ -1220,6 +1357,7 @@ struct CaptureInput {
     failed: Arc<AtomicBool>,
     packets: Arc<std::sync::atomic::AtomicU64>,
     gate: Arc<Gate>,
+    opened: Instant,
     id: Option<cpal::DeviceId>,
     name: String,
 }
@@ -1308,6 +1446,7 @@ fn build_capture_stream(
         failed,
         packets,
         gate,
+        opened: Instant::now(),
         id: cpal::traits::DeviceTrait::id(device).ok(),
         name,
     })
@@ -1389,11 +1528,21 @@ fn follow_microphones(
         // Start the first attempt now, and not in the next round of the loop.
         recovery.poll(input, queue.started, Instant::now());
     }
-    if input.is_none() {
-        AUDIO_LEVEL.store(0, Ordering::Relaxed);
-        // The first packet of the next microphone is a little older than now.
-        let recent = Instant::now().checked_sub(std::time::Duration::from_millis(200));
-        queue.fill_until(recent.unwrap_or(queue.started));
+    // The first packet of the next microphone is a little older than now.
+    let recent = Instant::now().checked_sub(std::time::Duration::from_millis(200));
+    let recent = recent.unwrap_or(queue.started);
+    match input {
+        None => {
+            AUDIO_LEVEL.store(0, Ordering::Relaxed);
+            queue.fill_until(queue.started, recent);
+        }
+        // The first packet is late. A Bluetooth headset can need seconds for it.
+        Some(input) if input.packets() == 0 && input.opened + BREAK < recent => {
+            input.gate.close();
+            queue.fill_until(input.opened, recent);
+            input.gate.open.store(true, Ordering::SeqCst);
+        }
+        Some(_) => {}
     }
     false
 }
@@ -1824,13 +1973,22 @@ impl DualSlotStats {
 struct PendingSourceSlots {
     last: Option<u64>,
     samples: BTreeMap<u64, Vec<f32>>,
-    /// The fields below are for `DualSourceSlots::by_time`. When the last chunk came:
-    heard: Option<Instant>,
+    /// The fields below are for `DualSourceSlots::by_time`.
+    pace: Pace,
     /// Slots between the number of a chunk and its place.
     shift: u64,
     /// The next chunk is the first one of a stream that was opened again.
     joins: bool,
+    /// These chunks came after a pause, see `stream_pace`.
+    waiting: Vec<AudioChunk>,
+    /// The audio goes into whole slots, so it is this much later than its place, in
+    /// seconds. The next side to join must not add its own part to that.
+    error: f64,
 }
+
+/// Seconds of one mixer slot.
+#[cfg(feature = "streaming")]
+const SLOT: f64 = 0.1;
 
 #[cfg(feature = "streaming")]
 impl PendingSourceSlots {
@@ -1839,41 +1997,8 @@ impl PendingSourceSlots {
         self.samples.insert(slot, samples);
     }
 
-    /// The slot that belongs to `time`, if this side counted on until then.
-    fn slot_at(&self, time: Instant) -> Option<u64> {
-        let (last, heard) = (self.last?, self.heard?);
-        let slots = |time: std::time::Duration| (time.as_millis() as u64 + 50) / 100;
-        let later = last + slots(time.saturating_duration_since(heard));
-        Some(later.saturating_sub(slots(heard.saturating_duration_since(time))))
-    }
-
-    /// Chunks are counted. The clock places only a stream that was opened again, or that
-    /// stopped for a while. `now_slot` is the slot of this chunk by the clock.
-    fn place(&mut self, chunk: &AudioChunk, now_slot: Option<u64>) -> u64 {
-        let stopped = self
-            .heard
-            .is_some_and(|heard| chunk.timestamp.saturating_duration_since(heard) > BREAK);
-        if self.joins {
-            self.join(chunk, now_slot);
-        } else if stopped {
-            let by_clock = now_slot.unwrap_or(0).saturating_sub(chunk.index);
-            self.shift = self.shift.max(by_clock);
-        }
-        // The last chunk from before the computer slept can arrive after `skip_sleep`.
-        self.heard = self.heard.max(Some(chunk.timestamp));
-        chunk.index + self.shift
-    }
-
-    fn join(&mut self, chunk: &AudioChunk, now_slot: Option<u64>) {
-        self.joins = false;
-        self.heard = None;
-        self.shift = now_slot.unwrap_or(0).saturating_sub(chunk.index);
-    }
-
-    fn is_live(&self, now: Instant) -> bool {
-        const QUIET: std::time::Duration = std::time::Duration::from_secs(1);
-        self.heard
-            .is_some_and(|heard| now.saturating_duration_since(heard) < QUIET)
+    fn is_live(&self, now: f64) -> bool {
+        self.pace.heard().is_some_and(|heard| now - heard < 1.0)
     }
 }
 
@@ -1896,16 +2021,31 @@ struct DualSourceSlots {
     /// The clock of this system goes on while the computer sleeps, as on Windows.
     counts_sleep: bool,
     checked: Option<Instant>,
+    /// When the computer woke up the last time, and how many seconds it slept.
+    woke: Option<(Instant, f64)>,
 }
 
-/// The tap of macOS sends its first audio when something plays, and that can be a minute
-/// after the microphone. The clock says where such a late call side begins.
+/// The tap of macOS sends its first audio when something plays, and a Bluetooth
+/// microphone needs seconds. The clock says where such a late side begins.
 #[cfg(feature = "streaming")]
 const LATE_START: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// After this time, the microphone is written without waiting for the call side.
+/// After this time, one side is written without waiting for the first audio of the other.
 #[cfg(feature = "streaming")]
-const QUIET_START: std::time::Duration = std::time::Duration::from_secs(1);
+const QUIET_START: f64 = 1.0;
+
+/// The first audio of a side that comes back is older than now, by its trial and by the
+/// time that it took to notice that the old stream is dead. So many slots are held back.
+#[cfg(feature = "streaming")]
+const HOLD_SLOTS: u64 = 15;
+
+/// One side of a call, and then the other one.
+#[cfg(feature = "streaming")]
+type Sides = fn(&mut DualSourceSlots) -> [&mut PendingSourceSlots; 2];
+#[cfg(feature = "streaming")]
+const VOICE: Sides = |slots| [&mut slots.voice, &mut slots.system];
+#[cfg(feature = "streaming")]
+const CALL: Sides = |slots| [&mut slots.system, &mut slots.voice];
 
 #[cfg(feature = "streaming")]
 impl DualSourceSlots {
@@ -1915,9 +2055,7 @@ impl DualSourceSlots {
             chunk.samples.fill(0.0);
         }
         if self.by_time.is_some() {
-            self.skip_sleep(chunk.timestamp);
-            let slot = self.voice.place(&chunk, self.slot_at(chunk.timestamp));
-            return self.queue_by_time(slot, chunk, |slots| &mut slots.voice);
+            return self.queue_by_time(chunk, VOICE);
         }
         if chunk.index == 0 {
             if let Some(origin) = self.clock_origin.take() {
@@ -1934,37 +2072,106 @@ impl DualSourceSlots {
     }
 
     fn queue_system(&mut self, chunk: AudioChunk) {
-        if let Some(started) = self.by_time {
-            self.skip_sleep(chunk.timestamp);
-            let first = self.system.heard.is_none() && self.system.last.is_none();
-            let late = chunk.timestamp.saturating_duration_since(started);
-            self.system.joins |= first && late > LATE_START + CHUNK_AGE;
-            let slot = self.system.place(&chunk, self.slot_at(chunk.timestamp));
-            return self.queue_by_time(slot, chunk, |slots| &mut slots.system);
+        if self.by_time.is_some() {
+            return self.queue_by_time(chunk, CALL);
         }
         let slot = dual_source_slot_for_chunk(self.slot_base, &chunk);
         self.next_slot.get_or_insert(slot);
         self.system.insert(slot, chunk.samples);
     }
 
-    fn queue_by_time(
-        &mut self,
-        slot: u64,
-        chunk: AudioChunk,
-        side: impl Fn(&mut Self) -> &mut PendingSourceSlots,
-    ) {
-        // What is written already stays.
-        if slot >= *self.next_slot.get_or_insert(slot) {
-            side(self).insert(slot, chunk.samples);
+    /// Chunks are counted. The clock places only a stream that is new, or that paused.
+    /// `sides` gives the side of the chunk first, and then the other one.
+    fn queue_by_time(&mut self, chunk: AudioChunk, sides: Sides) {
+        self.skip_sleep(chunk.timestamp);
+        let now = self.time(chunk.timestamp);
+        let [side, _] = sides(self);
+        let is_late = now > (LATE_START + CHUNK_AGE).as_secs_f64();
+        let paused = side.pace.paused(now, SLOT) || (side.pace.heard().is_none() && is_late);
+        if paused || (side.joins && !side.pace.is_waiting()) {
+            self.end_wait(sides);
+            sides(self)[0].pace.wait(now);
+        }
+        let [side, _] = sides(self);
+        let end = (chunk.index + side.shift + 1) as f64 * SLOT;
+        side.pace.hear(now, end);
+        if side.pace.is_waiting() {
+            side.waiting.push(chunk);
         } else {
-            let side = side(self);
+            self.place(chunk, sides);
+        }
+    }
+
+    fn place(&mut self, chunk: AudioChunk, sides: Sides) {
+        let next = *self.next_slot.get_or_insert(0);
+        let [side, _] = sides(self);
+        let slot = chunk.index + side.shift;
+        // What is written already stays.
+        if slot >= next {
+            side.insert(slot, chunk.samples);
+        } else {
             side.last = side.last.max(Some(slot));
         }
     }
 
-    /// The slot that belongs to `time`. The side that lost less audio is right.
-    fn slot_at(&self, time: Instant) -> Option<u64> {
-        self.voice.slot_at(time).max(self.system.slot_at(time))
+    /// Finds the place of a side that paused or that is new.
+    fn end_wait(&mut self, sides: Sides) {
+        let by_clock = self.clock_offset();
+        let [side, other] = sides(self);
+        let Some(offset) = side.pace.settle() else {
+            return;
+        };
+        let now = side.pace.heard().unwrap_or_default();
+        let joins = std::mem::take(&mut side.joins);
+        let before = side.pace.offset();
+        if joins || before.is_none_or(|before| offset - before >= LOST) {
+            // Both sides must be in step, so the other one says it best.
+            let in_step = other.pace.offset().map(|offset| (offset, other.error));
+            let in_step = in_step.filter(|_| other.is_live(now) && !other.pace.is_waiting());
+            let (place, error) = in_step.unwrap_or((by_clock, 0.0));
+            let least = if joins { -(side.shift as f64) } else { 0.0 };
+            let slots = ((offset - place) / SLOT).round().max(least);
+            let offset = offset - slots * SLOT;
+            side.shift = (side.shift as f64 + slots) as u64;
+            side.error = offset - place + error;
+            side.pace.go_on(offset, now);
+        }
+        for chunk in std::mem::take(&mut side.waiting) {
+            self.place(chunk, sides);
+        }
+    }
+
+    /// Seconds since the start, without the time that the computer slept.
+    fn time(&self, at: Instant) -> f64 {
+        let Some(started) = self.by_time else {
+            return 0.0;
+        };
+        let since = |at: Instant| match at.checked_duration_since(started) {
+            Some(after) => after.as_secs_f64(),
+            None => -started.duration_since(at).as_secs_f64(),
+        };
+        match self.woke {
+            // This is from before the sleep.
+            Some((woke, slept)) if at < woke => (since(at) + slept).min(since(woke)),
+            _ => since(at),
+        }
+    }
+
+    /// The clock minus the count, from the side that was there last.
+    fn clock_offset(&self) -> f64 {
+        let sides = [&self.voice, &self.system].into_iter();
+        let known = sides.filter_map(|side| {
+            let offset = side.pace.offset()?;
+            Some((side.pace.heard()?, offset - side.error))
+        });
+        let newest = known.max_by(|one, other| one.0.total_cmp(&other.0));
+        newest.map_or(0.0, |(_, offset)| offset)
+    }
+
+    /// The last slot that is over at `now`.
+    fn slot_at(&self, now: f64) -> Option<u64> {
+        let slots = ((now - self.clock_offset()) / SLOT + 0.5).floor();
+        (slots >= 1.0).then(|| slots as u64 - 1)
     }
 
     fn drain(
@@ -1974,19 +2181,6 @@ impl DualSourceSlots {
         is_mic_muted: impl Fn() -> bool,
     ) -> bool {
         let [voice, system] = [voice_rx, system_rx].map(|side| side.try_iter().collect::<Vec<_>>());
-        if self.by_time.is_some() {
-            for newest in [voice.last(), system.last()].into_iter().flatten() {
-                self.skip_sleep(newest.timestamp);
-            }
-            // The newest chunk says it best where a stream joins: the first packets of a
-            // device can come late, and then faster than the time.
-            if let Some(newest) = voice.last().filter(|_| self.voice.joins) {
-                self.voice.join(newest, self.slot_at(newest.timestamp));
-            }
-            if let Some(newest) = system.last().filter(|_| self.system.joins) {
-                self.system.join(newest, self.slot_at(newest.timestamp));
-            }
-        }
         let got_any = !voice.is_empty() || !system.is_empty();
         for chunk in voice {
             self.queue_voice(chunk, is_mic_muted());
@@ -2045,6 +2239,7 @@ impl DualSourceSlots {
             retired.stop();
             self.drain(&retired.receiver, &crossbeam_channel::never(), is_mic_muted);
         }
+        self.end_wait(VOICE);
         self.voice_missing = origin.is_none();
         self.clock_origin = origin;
         self.voice.joins = true;
@@ -2055,32 +2250,45 @@ impl DualSourceSlots {
         if let Some(retired) = retired {
             self.drain(&crossbeam_channel::never(), &retired.chunks, || false);
         }
+        self.end_wait(CALL);
         self.system.joins = true;
     }
 
     /// Which slots are complete now, and which are at the end when `ended` is set.
     fn complete_slot(&mut self, now: Instant, ended: bool) -> Option<u64> {
-        let Some(started) = self.by_time else {
+        if self.by_time.is_none() {
             return if ended {
                 self.last_slot()
             } else {
                 self.safe_slot()
             };
-        };
+        }
         self.skip_sleep(now);
-        let live = [&self.voice, &self.system].map(|side| side.is_live(now));
+        let now = self.time(now);
+        for sides in [VOICE, CALL] {
+            if ended || sides(self)[0].pace.is_settled(now) {
+                self.end_wait(sides);
+            }
+        }
+        self.next_slot.get_or_insert(0);
+        let sides = [&self.voice, &self.system];
+        let live = sides.map(|side| side.is_live(now));
         // A side that was never there yet is only slow to start.
-        let starts = |side: &PendingSourceSlots| side.heard.is_none() && !side.joins;
+        let starts = |side: &PendingSourceSlots| side.pace.heard().is_none() && !side.joins;
+        if ended {
+            let by_clock = self.slot_at(now).filter(|_| live == [false, false]);
+            return by_clock.max(self.last_slot());
+        }
+        if sides.iter().any(|side| side.pace.is_waiting())
+            || (sides.into_iter().any(starts) && now < QUIET_START)
+        {
+            return None;
+        }
         match live {
-            [false, false] if ended => self.slot_at(now).max(self.last_slot()),
-            _ if ended => self.last_slot(),
-            _ if starts(&self.voice) => None,
-            _ if starts(&self.system) && now < started + QUIET_START => None,
             [true, true] => self.safe_slot(),
-            // The first audio of a side that comes back is older, see `JOIN_CHUNKS`.
-            [true, false] => self.voice.last?.checked_sub(JOIN_CHUNKS as u64 + 3),
-            [false, true] => self.system.last?.checked_sub(JOIN_CHUNKS as u64 + 3),
-            [false, false] => self.slot_at(now)?.checked_sub(10),
+            [true, false] => self.voice.last?.checked_sub(HOLD_SLOTS),
+            [false, true] => self.system.last?.checked_sub(HOLD_SLOTS),
+            [false, false] => self.slot_at(now)?.checked_sub(HOLD_SLOTS),
         }
     }
 
@@ -2090,10 +2298,10 @@ impl DualSourceSlots {
         const ASLEEP: std::time::Duration = std::time::Duration::from_secs(9);
         let checked = self.checked.max(Some(now));
         let before = std::mem::replace(&mut self.checked, checked).unwrap_or(now);
-        if self.counts_sleep && now.saturating_duration_since(before) >= ASLEEP {
-            for side in [&mut self.voice, &mut self.system] {
-                side.heard = side.heard.map(|_| now);
-            }
+        let slept = now.saturating_duration_since(before);
+        if self.counts_sleep && slept >= ASLEEP {
+            self.by_time = self.by_time.map(|started| started + slept);
+            self.woke = Some((now, slept.as_secs_f64()));
         }
     }
 
@@ -2901,7 +3109,8 @@ fn record_to_wav_dual_source(
         }
     }
 
-    if total_samples == 0 {
+    // Silence alone is no recording.
+    if total_samples == 0 || slots.last_slot().is_none() {
         return Err(CaptureError::EmptyRecording);
     }
 
@@ -3166,11 +3375,13 @@ pub fn record_to_wav_with_lifecycle(
     if let Some(input) = &input {
         input.diagnostics.report_pending();
     } else {
-        writer_pump.queue.fill_until(Instant::now());
+        let queue = &writer_pump.queue;
+        queue.fill_until(queue.started, Instant::now());
     }
     // Stop callbacks before closing the writer queue. Seal the WAV before
     // touching OS teardown, which can block inside a driver.
     stop_flag.store(true, Ordering::Release);
+    let has_audio = writer_pump.queue.has_audio();
     let finalized = writer_pump.finish();
     retire_capture_resource(input);
     finalized?;
@@ -3207,7 +3418,7 @@ pub fn record_to_wav_with_lifecycle(
             "recording storage failed; partial audio preserved",
         )));
     }
-    if total_samples == 0 {
+    if total_samples == 0 || !has_audio {
         return Err(CaptureError::EmptyRecording);
     }
 
@@ -5775,7 +5986,7 @@ mod tests {
                     .flush_through(complete, writers, &None, stats)
                     .unwrap();
                 let waits = slot - slots.next_slot.unwrap().min(slot);
-                assert!(waits <= 15, "{waits} slots wait at {slot}");
+                assert!(waits <= 25, "{waits} slots wait at {slot}");
             }
             let end = slots.complete_slot(at(length - 1), true);
             slots.flush_through(end, writers, &None, stats).unwrap();
@@ -5847,6 +6058,7 @@ mod tests {
                 sender.send(test_chunk(index, 0.1, at(arrives))).unwrap();
             }
             slots.drain(&receiver, &crossbeam_channel::never(), || false);
+            slots.complete_slot(at(5_800), true);
             assert_eq!(
                 slots.voice.last,
                 Some(57),
@@ -5860,18 +6072,98 @@ mod tests {
     fn an_in_person_recording_does_not_hold_the_time_of_sleep() {
         let queue = CaptureWriteQueue::new(CAPTURE_WRITE_QUEUE_SAMPLES);
         let at = |millis| queue.started + std::time::Duration::from_millis(millis);
-        queue.push_packet(&[0.1; 160], false, at(10));
-        queue.push_packet(&[0.1; 160], false, at(3_600_000));
-        assert_eq!(queue.samples.len(), 320);
-        queue.fill_until(at(3_601_000));
-        assert_eq!(queue.samples.len(), 320 + 16_000);
-        queue.fill_until(at(7_200_000));
-        queue.push_packet(&[0.1; 160], true, at(7_200_500));
-        assert_eq!(queue.samples.len(), 320 + 16_000 + 8_000);
-        // A device that stopped for a moment, and one that is only late.
-        queue.push_packet(&[0.1; 160], false, at(7_201_500));
-        queue.push_packet(&[0.1; 160], false, at(7_201_800));
-        assert_eq!(queue.samples.len(), 320 + 16_000 + 8_000 + 16_000 + 160);
+        let packets = |times: std::ops::Range<u64>, joins: bool| {
+            for (index, time) in times.step_by(10).enumerate() {
+                queue.push_packet(&[0.1; 160], joins && index == 0, at(time + 10));
+            }
+        };
+        packets(0..20, false);
+        packets(3_600_000..3_600_020, false);
+        // No microphone works for a second.
+        queue.fill_until(queue.started, at(3_600_520));
+        queue.fill_until(queue.started, at(3_601_020));
+        // Then the computer sleeps, and a microphone joins after another half second.
+        queue.fill_until(queue.started, at(7_200_000));
+        packets(7_200_500..7_201_500, true);
+        // The device stops for a second.
+        packets(7_202_500..7_203_000, false);
+        queue.finish();
+        assert_eq!(
+            in_order(queue),
+            [
+                (true, 40),
+                (false, 1_500),
+                (true, 1_000),
+                (false, 1_000),
+                (true, 500)
+            ]
+        );
+    }
+
+    /// Audio and silence in the order of the file, with the length in ms.
+    fn in_order(queue: CaptureWriteQueue) -> Vec<(bool, usize)> {
+        let mut reader = CaptureReader::new(Arc::new(queue));
+        let mut batch = [0.0; 1_600];
+        let mut parts: Vec<(bool, usize)> = Vec::new();
+        loop {
+            let count = reader.take(&mut batch);
+            if count == 0 {
+                break;
+            }
+            for sample in &batch[..count] {
+                let heard = *sample != 0.0;
+                match parts.last_mut() {
+                    Some((last, length)) if *last == heard => *length += 1,
+                    _ => parts.push((heard, 1)),
+                }
+            }
+        }
+        // One sample less than a ms is the edge of a part.
+        parts.retain(|(_, length)| *length > 1);
+        parts
+            .into_iter()
+            .map(|(heard, length)| (heard, (length + 8) / 16))
+            .collect()
+    }
+
+    /// The audio of a pause can come after it all at once, or a part of it, or nothing.
+    #[test]
+    fn late_audio_is_in_an_in_person_recording_once() {
+        for pause in [100, 280, 380, 420, 600, 1_900] {
+            for late in [0, pause / 2, pause] {
+                let queue = CaptureWriteQueue::new(CAPTURE_WRITE_QUEUE_SAMPLES);
+                let at = |millis| queue.started + std::time::Duration::from_millis(millis);
+                for time in (0..5_000).step_by(10) {
+                    let into = (time + 10_u64).saturating_sub(2_000);
+                    if into <= pause - late && into > 0 {
+                        continue;
+                    }
+                    let arrives = if into > 0 && into < pause {
+                        2_000 + pause
+                    } else {
+                        time + 10
+                    };
+                    queue.push_packet(&[0.1; 160], false, at(arrives));
+                }
+                queue.finish();
+                let parts = in_order(queue);
+                let lost = pause - late;
+                let length: usize = parts.iter().map(|(_, length)| length).sum();
+                if lost == 0 {
+                    assert_eq!(parts, [(true, 5_000)], "{pause} ms, {late} ms late");
+                } else if pause > 410 {
+                    // The silence is where the audio is lost.
+                    let expected = [
+                        (true, 2_000),
+                        (false, lost as usize),
+                        (true, 3_000 - lost as usize),
+                    ];
+                    assert_eq!(parts, expected, "{pause} ms, {late} ms late");
+                } else {
+                    assert_eq!(length, 5_000 - lost as usize, "a short pause is not filled");
+                }
+            }
+        }
     }
 
     /// The tap of macOS waits for the first sound of the call. The microphone is written
@@ -5898,7 +6190,7 @@ mod tests {
                         .flush_through(complete, writers, &None, stats)
                         .unwrap();
                     let waits = slot - slots.next_slot.unwrap();
-                    assert!(waits <= 15, "{waits} slots wait at {slot}");
+                    assert!(waits <= 25, "{waits} slots wait at {slot}");
                 }
             });
             assert_eq!(voice, vec![10; length as usize]);

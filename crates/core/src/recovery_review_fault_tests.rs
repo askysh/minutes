@@ -1,7 +1,7 @@
 //! Review of the recovery: the mixer on a fake clock, and devices with faults.
 //!
-//! Tests with a name that begins with `defect` show an open defect of 25973a4a. They are
-//! ignored, so that the suite stays green: remove the attribute with the fix.
+//! Tests with a name that begins with `defect` show a defect of 25973a4a that is fixed
+//! now.
 
 use super::recovery_review_tests::{run_reporting, wav, Report};
 use super::*;
@@ -71,7 +71,6 @@ fn mute_goes_on_over_a_change_of_the_microphone() {
 
 /// The log says that ten seconds are silent, and the file does not have them.
 #[test]
-#[ignore = "open defect in 25973a4a: the first ten seconds are not in the file"]
 fn defect_a_microphone_that_sends_nothing_at_first() {
     let report = run_reporting("in-person/silent-start/5000/works-again/9000");
     let (file, lost) = (file_ms(&report), lost(&report));
@@ -166,11 +165,21 @@ mod mixer {
         }
         arrivals.sort_unstable();
         let (mut slot, mut waits) = (0_u64, 0);
+        // The slot of the first audio of each side.
+        let mut first = [None; 2];
         let mut check = |slots: &mut DualSourceSlots, complete| {
             while let Some(sides) = slots.take_slot(complete) {
                 for (side, audio) in sides.iter().enumerate() {
                     let heard = audio.as_ref().map(|audio| audio[0] as u64);
-                    assert_eq!(heard, Some(slot), "side {side}, slot {slot}");
+                    match (heard, first[side]) {
+                        (None, None) => {}
+                        // The other side began later, so it also ends later.
+                        (None, Some(first)) => assert!(slot >= first + CHUNKS, "{side} {slot}"),
+                        (Some(heard), _) => {
+                            let first = *first[side].get_or_insert(slot);
+                            assert_eq!(heard + first, slot, "side {side}, slot {slot}");
+                        }
+                    }
                 }
                 slot += 1;
             }
@@ -194,7 +203,18 @@ mod mixer {
         }
         let complete = slots.last_slot();
         check(&mut slots, complete);
-        assert_eq!(slot, CHUNKS);
+        // A side that starts late is in its place, and it stays there.
+        let first = first.map(Option::unwrap);
+        let late = begin_ms.map(|begin| if begin > 400 { begin } else { 0 });
+        for side in 0..2 {
+            let begins = if late[side] == 0 {
+                0
+            } else {
+                begin_ms[side] - begin_ms[1 - side]
+            };
+            assert!((first[side] * 100).abs_diff(begins) <= 60, "{first:?}");
+        }
+        assert_eq!(slot, CHUNKS + first[0].max(first[1]));
         println!("ppm {ppm:?} begin {begin_ms:?}: up to {waits} chunks wait");
     }
 
@@ -223,9 +243,20 @@ mod mixer {
         });
     }
 
+    #[test]
+    fn stalls_of_600_ms_change_nothing() {
+        drift_and(|side, index| {
+            let into = (index + side as u64 * 17) % 50;
+            if index > 50 && into < 7 {
+                600 - into * 100
+            } else {
+                0
+            }
+        });
+    }
+
     /// The limit is 400 ms for the time between two chunks, and a chunk is 100 ms.
     #[test]
-    #[ignore = "open defect in 25973a4a: stalls of 300 to 400 ms move a side for good"]
     fn defect_stalls_of_350_ms_change_nothing() {
         drift_and(|side, index| {
             let into = (index + side as u64 * 17) % 50;
@@ -392,14 +423,13 @@ mod mixer {
             for opened in [true, false] {
                 let worst = worst_step(1, opened, side);
                 println!("side {side}, opened {opened}: {worst} ms");
-                assert!(worst <= 60.0, "{worst} ms");
+                assert!(worst <= 50.0, "{worst} ms");
             }
         }
     }
 
-    /// Each break can round up again, and the larger number always wins.
+    /// Each break rounds once, and the next one must not add to that.
     #[test]
-    #[ignore = "open defect in 25973a4a: each break moves the side a little more"]
     fn defect_many_breaks_leave_the_sides_in_step() {
         let mut bad = Vec::new();
         for side in 0..2 {
@@ -407,7 +437,7 @@ mod mixer {
                 for count in [5, 20] {
                     let worst = worst_step(count, opened, side);
                     println!("side {side}, opened {opened}, {count} breaks: {worst} ms");
-                    if worst > 60.0 {
+                    if worst > 50.0 {
                         bad.push((side, opened, count, worst));
                     }
                 }
@@ -442,7 +472,7 @@ mod mixer {
             worst = worst.max(record(sides, 12_000, 330).worst());
         }
         println!("both sides lost once: up to {worst} ms apart");
-        assert!(worst <= 110.0, "{worst}");
+        assert!(worst <= 50.0, "{worst}");
     }
 
     #[test]
@@ -454,14 +484,13 @@ mod mixer {
                 opened: false,
             }];
             let heard = record([whole(9_000), call], 9_000, 330);
-            assert!(heard.worst() <= 60.0, "{begin}: {} ms", heard.worst());
+            assert!(heard.worst() <= 50.0, "{begin}: {} ms", heard.worst());
             assert_eq!([heard.missing_chunks(0), heard.missing_chunks(1)], [0, 0]);
         }
     }
 
     /// The microphone of a headset needs two seconds, and the call side is there.
     #[test]
-    #[ignore = "open defect, also in v0.34.2: a late microphone is not placed by the clock"]
     fn defect_a_microphone_that_starts_late_is_in_step() {
         let voice = vec![Part {
             from_ms: 2_000,
@@ -469,13 +498,12 @@ mod mixer {
             opened: false,
         }];
         let heard = record([voice, whole(9_000)], 9_000, 330);
-        assert!(heard.worst() <= 60.0, "{} ms", heard.worst());
+        assert!(heard.worst() <= 50.0, "{} ms", heard.worst());
     }
 
     /// The old microphone is silent with no error, and the better one was on trial for
     /// 700 ms when that is found out.
     #[test]
-    #[ignore = "open defect in 25973a4a: the first audio of the new microphone is dropped"]
     fn defect_a_microphone_that_joins_after_its_trial_loses_nothing() {
         let voice = vec![
             Part {
@@ -541,26 +569,110 @@ mod mixer {
         }
     }
 
+    /// The check with a real headset opens both sides long before it begins to count.
+    #[test]
+    fn a_mixer_that_begins_in_the_middle_has_both_sides_in_step() {
+        let origin = Instant::now();
+        let mut slots = DualSourceSlots {
+            by_time: Some(origin),
+            next_slot: Some(150),
+            ..Default::default()
+        };
+        let mut heard = Vec::new();
+        for tenth in 150..200_u64 {
+            let now = origin + Duration::from_millis((tenth + 1) * 100 + 20);
+            // The call side began seven seconds after the microphone.
+            for (index, is_voice) in [(tenth, true), (tenth - 70, false)] {
+                let chunk = AudioChunk {
+                    samples: vec![tenth as f32],
+                    rms: 0.0,
+                    timestamp: now,
+                    index,
+                    source: SourceRole::Default,
+                };
+                match is_voice {
+                    true => slots.queue_voice(chunk, false),
+                    false => slots.queue_system(chunk),
+                }
+            }
+            let complete = slots.complete_slot(now, false);
+            while let Some(slot) = slots.take_slot(complete) {
+                heard.push(slot.map(|audio| audio.map(|audio| audio[0])));
+            }
+        }
+        assert!(heard.len() >= 48, "{}", heard.len());
+        for (index, slot) in heard.into_iter().enumerate() {
+            assert_eq!(slot, [Some(150.0 + index as f32); 2]);
+        }
+    }
+
+    /// What the old call side sent last is still in its channel.
+    #[test]
+    fn the_last_audio_of_a_call_side_that_is_replaced_is_kept() {
+        let origin = Instant::now();
+        let mut slots = DualSourceSlots {
+            by_time: Some(origin),
+            ..Default::default()
+        };
+        let (mut side, _) = tap(|| true);
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        side.chunks = receiver;
+        for index in 0..3 {
+            let chunk = AudioChunk {
+                samples: vec![0.5],
+                rms: 0.5,
+                timestamp: origin + Duration::from_millis(index * 100 + 110),
+                index,
+                source: SourceRole::Default,
+            };
+            sender.send(chunk).unwrap();
+        }
+        slots.change_call_side(Some(&side));
+        assert_eq!(slots.system.last, Some(2));
+        assert_eq!(slots.system.samples.len(), 3);
+    }
+
     /// The other app stops its sound a moment after the tap has sent its last packet. No
     /// audio is lost, and no log line may say so.
     #[test]
     fn defect_the_end_of_a_sound_is_no_lost_part() {
-        let folder = tempfile::tempdir().unwrap();
-        if std::env::var("REVIEW_LOG").is_err() {
+        // HAL says so a moment later.
+        let lost = lost_by_a_tap("the_end_of_a_sound", 1_300, u64::MAX);
+        assert!(lost.is_empty(), "{lost:?}");
+    }
+
+    /// It stops for a second while something plays. This is no silence of the call.
+    #[test]
+    fn a_short_pause_of_the_tap_is_in_the_log() {
+        let lost = lost_by_a_tap("a_short_pause", u64::MAX, 2_200);
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert!((0.8..1.5).contains(&lost[0]), "{lost:?}");
+    }
+
+    /// The seconds of each lost part in the log. The tap sends packets until 1.2 s, and
+    /// again from `sends_again` on. Another app plays until `plays_until`.
+    fn lost_by_a_tap(test: &str, plays_until: u64, sends_again: u64) -> Vec<f64> {
+        let name = std::thread::current().name().unwrap().to_string();
+        if std::env::var("REVIEW_LOG").as_deref() != Ok(test) {
+            let folder = tempfile::tempdir().unwrap();
             let output = crate::engine_process::command(std::env::current_exe().unwrap())
-                .args(["--exact", "--nocapture"])
-                .arg("capture::recovery_review_fault_tests::mixer::defect_the_end_of_a_sound_is_no_lost_part")
-                .env("REVIEW_LOG", "1")
+                .args(["--exact", "--nocapture", &name])
+                .env("REVIEW_LOG", test)
                 .env("HOME", folder.path())
                 .env("MINUTES_DATA_DIR", folder.path())
                 .output()
                 .unwrap();
-            let text = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success(), "{text}");
+            let told = String::from_utf8_lossy(&output.stdout);
+            assert!(told.contains("the tap was polled"), "{told}");
             let log = folder.path().join("logs").join("minutes.log");
             let log = std::fs::read_to_string(log).unwrap_or_default();
-            assert!(!log.contains("recording_part_lost"), "{log}");
-            return;
+            let entries = log
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+            return entries
+                .filter(|entry| entry["step"] == "recording_part_lost")
+                .map(|entry| entry["seconds"].as_f64().unwrap())
+                .collect();
         }
         static PLAYS: AtomicBool = AtomicBool::new(true);
         let (side, packets) = tap(|| PLAYS.load(Ordering::SeqCst));
@@ -569,15 +681,16 @@ mod mixer {
         let begin = Instant::now();
         while begin.elapsed() < Duration::from_millis(3_000) {
             let ms = begin.elapsed().as_millis() as u64;
-            if ms < 1_200 {
+            if !(1_200..sends_again).contains(&ms) {
                 packets.store(ms / 10, Ordering::SeqCst);
             }
-            // HAL says so a moment later.
-            PLAYS.store(ms < 1_300, Ordering::SeqCst);
+            PLAYS.store(ms < plays_until, Ordering::SeqCst);
             recovery.poll(&mut current, begin, Instant::now());
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(current.is_some());
+        println!("the tap was polled");
+        std::process::exit(0);
     }
 
     /// Core Audio is asked on the thread of the recording loop. If that call hangs, both

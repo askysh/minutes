@@ -1,8 +1,9 @@
 //! Review of the recovery of Mac calls and in-person recordings.
 //!
 //! The tests here run whole recordings with fake devices of any sample rate, and they
-//! also compile and pass on v0.34.2: `expected` is what that version writes. Tests that
-//! show an open defect are ignored, and each says so.
+//! also compile and pass on v0.34.2, but for a microphone that starts late: `expected` is
+//! what that version writes. Tests with a name that begins with `defect` show a defect of
+//! 25973a4a that is fixed now.
 
 use super::*;
 use crate::resample::BandLimitedResampler;
@@ -324,14 +325,23 @@ pub(super) fn wav(path: &Path) -> Vec<i16> {
 }
 
 /// The first samples must be exactly those of the device. The last 400 ms can be on
-/// their way when the recording stops. The microphone of a call that starts late is early
-/// by that time in the file, so there is silence of the same length at the end. v0.34.2
-/// does the same.
+/// their way when the recording stops. Before a microphone that starts late there is
+/// silence of the right length, and that is the only difference from v0.34.2.
 fn assert_exact(path: &Path, name: &str, spec: Spec, least_ms: u64) {
     let file = wav(path);
-    let is_call = path.with_file_name("test.wav") != path;
-    let open_end = 400 + spec.stall.1 + if is_call { spec.start_ms } else { 0 };
-    let sure = file.len().saturating_sub(open_end as usize * 16);
+    let silent = file.iter().take_while(|sample| **sample == 0).count();
+    let late_ms = if spec.start_ms > 400 {
+        spec.start_ms
+    } else {
+        0
+    };
+    // The mixer of a call has slots of 100 ms, and the device needs a moment to open.
+    let wrong = (silent as u64 / 16).abs_diff(late_ms);
+    assert!(wrong <= if late_ms > 0 { 100 } else { 0 }, "{silent} zeros");
+    let file = &file[if late_ms > 0 { silent } else { 0 }..];
+    let sure = file
+        .len()
+        .saturating_sub((400 + spec.stall.1) as usize * 16);
     assert!(sure as u64 >= least_ms * 16, "only {} ms", file.len() / 16);
     let expected = expected(name, spec, sure);
     if let Some(at) = (0..sure).find(|&at| file[at] != expected[at]) {
@@ -382,6 +392,8 @@ fn run(scenario: &str) -> (tempfile::TempDir, String) {
         .env("USERPROFILE", folder.path())
         .env("MINUTES_DATA_DIR", folder.path())
         .env("XDG_CONFIG_HOME", folder.path())
+        // Without this, `ps` runs many times per second in each recording.
+        .env(if cfg!(unix) { "PATH" } else { "NO_PATH" }, folder.path())
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stderr);
@@ -562,6 +574,9 @@ normal! {
     normal_in_person_24k: "in-person 24000 1 16000 1 0 0 60";
     normal_in_person_44k_stereo: "in-person 44100 2 16000 1 0 200 60";
     normal_in_person_48k_stereo_stalls_390: "in-person 48000 2 16000 1 0 380 0";
+    normal_in_person_stalls_100: "in-person 44100 1 16000 1 0 100 30";
+    normal_in_person_stalls_280: "in-person 16000 1 16000 1 0 280 30";
+    normal_in_person_stalls_600: "in-person 48000 1 16000 1 0 600 30";
     normal_in_person_slow_start: "in-person 24000 1 16000 1 3000 0 0";
 }
 
@@ -570,15 +585,17 @@ normal! {
     normal_call_16k_and_48k_stereo: "call 16000 1 48000 2 0 0 0";
     normal_call_44k_and_24k: "call 44100 1 24000 2 0 0 80";
     normal_call_48k_stereo_and_44k: "call 48000 2 44100 1 0 200 60";
+    normal_call_stalls_100: "call 16000 1 44100 2 0 100 60";
+    normal_call_stalls_600: "call 48000 1 44100 2 0 600 0";
+    normal_call_stalls_600_and_jitter: "call 24000 1 48000 2 0 600 60";
     normal_call_stalls_280: "call 48000 1 48000 2 0 280 0";
     normal_call_mic_starts_after_1s: "call 24000 1 48000 2 1000 0 0";
     normal_call_mic_starts_after_3s: "call 24000 1 48000 2 3000 0 0";
 }
 
-/// Late packets of up to 400 ms that lose nothing. v0.34.2 keeps this exact.
+/// Late packets that lose nothing. v0.34.2 keeps this exact.
 #[cfg(feature = "streaming")]
 #[test]
-#[ignore = "open defect in 25973a4a: a stall of more than 300 ms moves a side for good"]
 fn defect_normal_call_stalls_380() {
     check_normal("call 48000 1 48000 2 0 380 0");
 }

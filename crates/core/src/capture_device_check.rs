@@ -68,8 +68,10 @@ struct InPerson {
     input: Option<CaptureInput>,
     recovery: MicrophoneRecovery<OnlyMicrophones>,
     queue: Arc<CaptureWriteQueue>,
-    /// The packets of the microphone in use at the last slot.
-    packets: u64,
+    reader: CaptureReader,
+    slot: Vec<f32>,
+    /// How much of the slot is from a microphone.
+    heard: u64,
 }
 
 impl InPerson {
@@ -85,8 +87,10 @@ impl InPerson {
         Ok(Self {
             input: Some(input),
             recovery: MicrophoneRecovery::new(source, Instant::now()),
+            reader: CaptureReader::new(Arc::clone(&queue)),
             queue,
-            packets: 0,
+            slot: Vec::new(),
+            heard: 0,
         })
     }
 }
@@ -95,15 +99,22 @@ impl Rig for InPerson {
     fn step(&mut self, sides: &mut [Tally; 2]) {
         follow_microphones(&mut self.recovery, &mut self.input, &self.queue);
         const SLOT_SAMPLES: usize = 1_600;
-        while self.queue.samples.len() >= SLOT_SAMPLES {
-            let slot: Vec<f32> = (0..SLOT_SAMPLES)
-                .filter_map(|_| self.queue.samples.pop())
-                .collect();
-            // A microphone that is muted sends zeros, and that is no gap.
-            let packets = self.input.as_ref().map_or(0, |input| input.packets());
-            let arrives = packets != 0 && packets != self.packets;
-            self.packets = packets;
-            sides[0].add(arrives.then_some(&slot));
+        loop {
+            let mut batch = [0.0; SLOT_SAMPLES];
+            let left = SLOT_SAMPLES - self.slot.len();
+            let before = self.reader.taken;
+            let count = self.reader.take(&mut batch[..left]);
+            if count == 0 {
+                return;
+            }
+            self.slot.extend(&batch[..count]);
+            self.heard += self.reader.taken - before;
+            if self.slot.len() == SLOT_SAMPLES {
+                // A microphone that is muted sends zeros, and that is no gap.
+                let arrives = std::mem::take(&mut self.heard) as usize > SLOT_SAMPLES / 2;
+                sides[0].add(arrives.then_some(&self.slot));
+                self.slot.clear();
+            }
         }
     }
 
@@ -132,6 +143,67 @@ struct Call {
     slots: DualSourceSlots,
     origin: Instant,
     untouched: UntouchedTap,
+}
+
+/// Opens a tap while nothing plays, and prints how it behaves. `play` starts the sound
+/// when the tap waits for it.
+fn open_in_silence(
+    about: &str,
+    open: impl FnOnce() -> Result<CallSide, CaptureError> + Send,
+    play: &mut Option<impl FnOnce()>,
+) -> Result<CallSide, CaptureError> {
+    const SILENCE: Duration = Duration::from_secs(5);
+    let opening = Instant::now();
+    let (side, took) = std::thread::scope(|scope| {
+        let opened = scope.spawn(move || open().map(|side| (side, opening.elapsed())));
+        while !opened.is_finished() && opening.elapsed() < SILENCE {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !opened.is_finished() {
+            println!("TAP, {about}: the start still blocks after {SILENCE:?} of silence. The tone starts now.");
+            if let Some(play) = play.take() {
+                play();
+            }
+        }
+        let failed = |_| CaptureError::Io(std::io::Error::other("the start of the tap failed"));
+        opened.join().map_err(failed)?
+    })?;
+    let silent = play.is_some() && !crate::system_audio_backend::something_plays();
+    let before = side.packets();
+    std::thread::sleep(Duration::from_secs(4));
+    let silent = silent && !crate::system_audio_backend::something_plays();
+    println!(
+        "TAP, {about}: the start took {} ms. After that, {} packets came in 4 s while {}.",
+        took.as_millis(),
+        side.packets() - before,
+        if silent {
+            "nothing played"
+        } else {
+            "SOMETHING PLAYED, so this does not count"
+        }
+    );
+    Ok(side)
+}
+
+/// Prints when each tap sends its first packet after the tone started.
+fn print_first_packets(taps: [(&str, &CallSide); 2], played: Instant) {
+    let before = taps.map(|(_, side)| side.packets());
+    let mut waits = [true; 2];
+    while waits.contains(&true) && played.elapsed() < Duration::from_secs(20) {
+        for (index, (about, side)) in taps.iter().enumerate() {
+            if waits[index] && side.packets() != before[index] {
+                waits[index] = false;
+                let waited = played.elapsed().as_millis();
+                println!("TAP, {about}: a packet came {waited} ms after the tone started.");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for (index, (about, _)) in taps.iter().enumerate() {
+        if waits[index] {
+            println!("TAP, {about}: NO packet came in 20 s after the tone started.");
+        }
+    }
 }
 
 impl Call {
@@ -171,21 +243,17 @@ impl Call {
             };
             Ok(CallSide::new(stream, chunks, &plan, output))
         };
-        let (opening, call) = (Instant::now(), start(true)?);
-        let quiet = Duration::from_secs(4);
-        let early = first_sample_time(&call.chunks, quiet, || call.has_error());
-        play();
-        first_sample_time(&call.chunks, limit, || call.has_error());
-        println!(
-            "The call side sent its first audio after {} ms{}.",
-            opening.elapsed().as_millis(),
-            if early.is_some() {
-                ""
-            } else {
-                ". It waited until something played"
-            }
-        );
-        let untouched = start(false)?;
+        // The tap waits for a sound with the first setting, or so says its name. A
+        // recording begins with that one. A tap that is opened again has the other one.
+        const TAPS: [&str; 2] = ["auto-start on", "auto-start off"];
+        let mut play = Some(play);
+        let call = open_in_silence(TAPS[0], || start(true), &mut play)?;
+        let untouched = open_in_silence(TAPS[1], || start(false), &mut play)?;
+        if let Some(play) = play.take() {
+            let played = Instant::now();
+            play();
+            print_first_packets([(TAPS[0], &call), (TAPS[1], &untouched)], played);
+        }
         let microphones = CallMicrophones {
             microphones: Microphones { wanted: None },
             on_clock: false,
@@ -197,14 +265,17 @@ impl Call {
             stop: Arc::clone(stop),
         };
         // The check begins now, and not with the audio that waited for the tap.
-        let _ = voice.receiver.try_iter().count();
+        for chunks in [&voice.receiver, &call.chunks, &untouched.chunks] {
+            let _ = chunks.try_iter().count();
+        }
         Ok(Self {
             voice: Some(voice),
             call: Some(call),
             microphone: MicrophoneRecovery::new(microphones, Instant::now()),
             call_recovery: MicrophoneRecovery::new(source, Instant::now()),
             slots: DualSourceSlots {
-                by_time: Some(Instant::now()),
+                by_time: Some(origin),
+                next_slot: Some(origin.elapsed().as_millis() as u64 / 100),
                 ..Default::default()
             },
             origin,
