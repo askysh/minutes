@@ -1,10 +1,11 @@
 use super::*;
 use crate::streaming::AudioChunk;
 use crossbeam_channel::{bounded, unbounded, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-const PATIENCE: Duration = Duration::from_secs(5);
+const PATIENCE: Duration = Duration::from_secs(8);
 
 /// What the fake Windows does with each request to open a stream.
 #[derive(Clone)]
@@ -13,12 +14,15 @@ enum Answer {
     NoDevice,
     Error,
     Hang,
+    /// RPC_E_CHANGED_MODE on the thread that got this answer first, always.
+    BadThread(&'static str),
 }
 
 struct FakeSource {
     answers: Vec<Answer>,
     opened: Sender<(StreamId, Sender<LoopbackEvent>)>,
     closed: Sender<StreamId>,
+    bad_thread: Arc<OnceLock<ThreadId>>,
 }
 
 /// Reports its name when it is dropped.
@@ -39,11 +43,17 @@ impl LoopbackSource for FakeSource {
     fn open(
         &mut self,
         stream: StreamId,
+        _failures: u32,
         events: Sender<LoopbackEvent>,
     ) -> Result<(FakeStream, String), OpenError> {
         let index = (stream.generation as usize - 1).min(self.answers.len() - 1);
+        let here = std::thread::current().id();
         match self.answers[index].clone() {
-            Answer::Device(name) => {
+            Answer::BadThread(_) if *self.bad_thread.get_or_init(|| here) == here => {
+                let reason = "Cannot change thread mode after it is set.";
+                Err(OpenError::Failed(reason.into()))
+            }
+            Answer::Device(name) | Answer::BadThread(name) => {
                 self.opened.send((stream, events)).unwrap();
                 let closed = self.closed.clone();
                 Ok((FakeStream { stream, closed }, name.into()))
@@ -83,13 +93,15 @@ fn start_both(
     let (closed_tx, closed) = unbounded();
     let notices = Arc::new(Mutex::new(Vec::new()));
     let heard = Arc::clone(&notices);
-    let source = |role| FakeSource {
+    let bad_thread = Arc::default();
+    let source = move |role| FakeSource {
         answers: match role {
             Role::Default => answers.clone(),
             Role::Communications => communications.clone(),
         },
         opened: opened_tx.clone(),
         closed: closed_tx.clone(),
+        bad_thread: Arc::clone(&bad_thread),
     };
     let capture = LoopbackCapture::start(source, sink, Instant::now(), missing, move |notice| {
         heard.lock().unwrap().push(notice.clone());
@@ -154,6 +166,40 @@ fn a_failed_stream_is_replaced_and_the_device_name_follows() {
     assert!(fixture.opened.is_empty(), "one change, one new stream");
     assert_eq!(fixture.notices.lock().unwrap().len(), 2);
     assert!(!capture.is_lost());
+}
+
+#[test]
+fn an_error_that_belongs_to_one_thread_does_not_last() {
+    let answers = vec![Answer::Device("Speakers"), Answer::BadThread("Headphones")];
+    let fixture = start(answers, MissingDevice::Refuse);
+    let capture = fixture.capture.unwrap();
+    let (stream, events) = fixture.opened.recv_timeout(PATIENCE).unwrap();
+    let reason = "changed".into();
+    events
+        .send(LoopbackEvent::StreamFailed { stream, reason })
+        .unwrap();
+    wait_until("the new device", || {
+        capture.device().as_deref() == Some("Headphones")
+    });
+}
+
+#[test]
+fn an_open_call_that_hangs_does_not_stop_the_next_one() {
+    let answers = vec![
+        Answer::Device("Speakers"),
+        Answer::Hang,
+        Answer::Device("Headphones"),
+    ];
+    let fixture = start(answers, MissingDevice::Refuse);
+    let capture = fixture.capture.unwrap();
+    let (stream, events) = fixture.opened.recv_timeout(PATIENCE).unwrap();
+    let reason = "changed".into();
+    events
+        .send(LoopbackEvent::StreamFailed { stream, reason })
+        .unwrap();
+    wait_until("the new device", || {
+        capture.device().as_deref() == Some("Headphones")
+    });
 }
 
 #[test]

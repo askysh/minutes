@@ -1,23 +1,32 @@
 //! The WASAPI side of loopback capture, through cpal.
 
 use super::endpoints::communications_output_id;
-use super::engine::LoopbackEvent;
+use super::engine::{LoopbackEvent, Notice};
 use super::lane::{Role, StreamId};
-use super::notices::report;
+use super::notices::Reporter;
 use super::recovery::OpenError;
 use super::timeline::{mono_mix, LoopbackPacket};
 use super::worker::{LoopbackCapture, LoopbackSource, MissingDevice};
 use crate::error::CaptureError;
+use crate::microphone_recovery::stand_in;
 use crate::system_audio_backend::AudioSink;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample, StreamInstant};
-use crossbeam_channel::Sender;
+use crossbeam_channel::{unbounded, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How often a quiet stream is compared with the format of its device.
 const FORMAT_CHECK: Duration = Duration::from_secs(2);
+
+/// How often the device to follow is tried while another one stands in for it. It is
+/// longer than the time after which a stream counts as stable.
+const STAND_IN_CHECK: Duration = Duration::from_millis(2_500);
+
+/// A Bluetooth headset needs a moment to settle, and an output that stands in for it
+/// may play nothing. This many attempts take about two seconds.
+const PATIENCE: u32 = 4;
 
 /// Start to capture what Windows plays, and send it to `sink` as call chunks. The
 /// first chunk begins at `origin`.
@@ -27,6 +36,8 @@ pub(crate) fn start(
     missing: MissingDevice,
 ) -> Result<LoopbackCapture, CaptureError> {
     let source = |role| WasapiSource { role };
+    let reporter = Reporter::default();
+    let report = move |notice: &Notice| reporter.report(notice);
     LoopbackCapture::start(source, sink, origin, missing, report).map_err(|error| match error {
         OpenError::NoOutputDevice => CaptureError::DeviceNotFound,
         OpenError::Failed(reason) => CaptureError::Io(std::io::Error::other(format!(
@@ -44,11 +55,12 @@ pub(crate) fn followed_output_name() -> Option<String> {
 ///
 /// `NoOutputDevice` for the communications role means that Windows gives call
 /// apps the default device, so its own stream would record everything twice.
-fn followed_output(role: Role) -> Result<cpal::Device, OpenError> {
+fn followed_id(role: Role) -> Result<cpal::DeviceId, OpenError> {
     let host = crate::capture::cached_default_host();
     let default = host
         .default_output_device()
         .ok_or(OpenError::NoOutputDevice)?;
+    let default = default.id().map_err(failed)?;
     if role == Role::Default {
         return Ok(default);
     }
@@ -56,11 +68,30 @@ fn followed_output(role: Role) -> Result<cpal::Device, OpenError> {
         .map_err(|error| OpenError::Failed(format!("no communications device: {error}")))?
         .ok_or(OpenError::NoOutputDevice)?;
     let id = cpal::DeviceId::new(host.id(), id);
-    if default.id().map_err(failed)? == id {
+    if default == id {
         return Err(OpenError::NoOutputDevice);
     }
-    host.device_by_id(&id)
-        .ok_or_else(|| OpenError::Failed("the communications device is not available".into()))
+    Ok(id)
+}
+
+/// Always a device by its own id. `capture::listed_device` says why.
+fn followed_output(role: Role) -> Result<cpal::Device, OpenError> {
+    let id = followed_id(role)?;
+    crate::capture::cached_default_host()
+        .device_by_id(&id)
+        .ok_or_else(|| OpenError::Failed("the output device is not available".into()))
+}
+
+/// Another output that works, for when the default one cannot be recorded.
+fn other_output(index: usize) -> Option<cpal::Device> {
+    let followed = [Role::Default, Role::Communications].map(|role| followed_id(role).ok());
+    let devices = crate::capture::cached_default_host().devices().ok()?;
+    let mut others: Vec<_> = devices
+        .filter(|device| device.id().is_ok_and(|id| !followed.contains(&Some(id))))
+        .filter(|device| device.default_output_config().is_ok())
+        .collect();
+    let index = index.checked_rem(others.len())?;
+    Some(others.swap_remove(index))
 }
 
 fn device_name(device: &cpal::Device) -> Option<String> {
@@ -73,11 +104,13 @@ struct WasapiSource {
 }
 
 struct WasapiStream {
+    id: StreamId,
     _stream: cpal::Stream,
     route: Route,
     /// Set by each packet, and cleared by each check of the route.
     active: Arc<AtomicBool>,
     format_checked: Instant,
+    stands_in: bool,
 }
 
 /// What a stream was built for. A stream on another route records nothing useful.
@@ -93,16 +126,69 @@ impl LoopbackSource for WasapiSource {
     fn open(
         &mut self,
         stream: StreamId,
+        failures: u32,
         events: Sender<LoopbackEvent>,
     ) -> Result<(WasapiStream, String), OpenError> {
-        let device = followed_output(self.role)?;
-        let name = device_name(&device).unwrap_or_else(|| "default output".into());
+        let followed = followed_output(self.role);
+        // The default device is recorded anyway, so nothing stands in for the other.
+        let other = match (&followed, self.role) {
+            (Err(OpenError::NoOutputDevice), _) | (_, Role::Communications) => None,
+            _ => stand_in(failures, PATIENCE).and_then(other_output),
+        };
+        match other {
+            Some(other) => WasapiStream::open(&other, stream, events, true),
+            None => WasapiStream::open(&followed?, stream, events, false),
+        }
+    }
+
+    fn is_current(&mut self, stream: &mut WasapiStream) -> bool {
+        let Ok(id) = followed_id(self.role) else {
+            return false;
+        };
+        let host = crate::capture::cached_default_host();
+        if stream.stands_in {
+            if stream.format_checked.elapsed() < STAND_IN_CHECK {
+                return true;
+            }
+            stream.format_checked = Instant::now();
+            let (unheard, _) = unbounded();
+            let followed = host.device_by_id(&id);
+            return host.device_by_id(&stream.route.id).is_some()
+                && !followed.is_some_and(|device| {
+                    WasapiStream::open(&device, stream.id, unheard, false).is_ok()
+                });
+        }
+        if id != stream.route.id {
+            return false;
+        }
+        if stream.format_checked.elapsed() < FORMAT_CHECK {
+            return true;
+        }
+        stream.format_checked = Instant::now();
+        // A stream with packets works. A quiet one can be idle, or it can be left
+        // over from before a change of the device format.
+        stream.active.swap(false, Ordering::Relaxed)
+            || host
+                .device_by_id(&id)
+                .and_then(|device| device.default_output_config().ok())
+                .is_some_and(|config| config == stream.route.config)
+    }
+}
+
+impl WasapiStream {
+    fn open(
+        device: &cpal::Device,
+        id: StreamId,
+        events: Sender<LoopbackEvent>,
+        stands_in: bool,
+    ) -> Result<(Self, String), OpenError> {
+        let name = device_name(device).unwrap_or_else(|| "default output".into());
         let route = Route {
             id: device.id().map_err(failed)?,
             config: device.default_output_config().map_err(failed)?,
         };
         let callbacks = Callbacks {
-            stream,
+            stream: id,
             events,
             clock: Arc::default(),
             active: Arc::default(),
@@ -113,42 +199,25 @@ impl LoopbackSource for WasapiSource {
         // Shared-mode WASAPI mixes in 32-bit float. The others are for drivers
         // that report something else.
         let stream = match config.sample_format() {
-            SampleFormat::F32 => callbacks.build::<f32>(&device, config),
-            SampleFormat::I16 => callbacks.build::<i16>(&device, config),
-            SampleFormat::I32 => callbacks.build::<i32>(&device, config),
+            SampleFormat::F32 => callbacks.build::<f32>(device, config),
+            SampleFormat::I16 => callbacks.build::<i16>(device, config),
+            SampleFormat::I32 => callbacks.build::<i32>(device, config),
             format => Err(OpenError::Failed(format!(
                 "{name} uses the sample format {format}, which is not supported"
             ))),
         }?;
         let _ = clock.set(StreamClock::read(&stream));
         stream.play().map_err(failed)?;
-        tracing::info!(device = %name, ?config, "WASAPI loopback stream opened");
-        let stream = WasapiStream {
+        tracing::info!(device = %name, ?config, stands_in, "WASAPI loopback stream opened");
+        let stream = Self {
+            id,
             _stream: stream,
             route,
             active,
             format_checked: Instant::now(),
+            stands_in,
         };
         Ok((stream, name))
-    }
-
-    fn is_current(&mut self, stream: &mut WasapiStream) -> bool {
-        let Ok(device) = followed_output(self.role) else {
-            return false;
-        };
-        if device.id().ok().as_ref() != Some(&stream.route.id) {
-            return false;
-        }
-        if stream.format_checked.elapsed() < FORMAT_CHECK {
-            return true;
-        }
-        stream.format_checked = Instant::now();
-        // A stream with packets works. A quiet one can be idle, or it can be left
-        // over from before a change of the device format.
-        stream.active.swap(false, Ordering::Relaxed)
-            || device
-                .default_output_config()
-                .is_ok_and(|config| config == stream.route.config)
     }
 }
 
@@ -257,6 +326,7 @@ fn in_words(error: &cpal::Error) -> String {
     match error.kind() {
         ErrorKind::DeviceBusy => "another app uses the output device in exclusive mode, and Windows then lets no other app record it".into(),
         ErrorKind::StreamInvalidated => "the output device changed".into(),
+        ErrorKind::DeviceNotAvailable => "the output device went away".into(),
         _ => error.to_string(),
     }
 }
@@ -278,12 +348,27 @@ mod tests {
         assert_eq!(earlier, clock.instant - Duration::from_secs(1));
     }
 
+    /// A real call lost most of its audio through cpal's virtual default device.
+    /// `capture::listed_device` has the details. CI has no output device.
+    #[test]
+    fn the_followed_output_is_never_the_virtual_default_device() {
+        let virtual_default = crate::capture::cached_default_host().default_output_device();
+        let Some(virtual_default) = virtual_default else {
+            return;
+        };
+        let followed = followed_output(Role::Default).unwrap();
+        assert!(followed != virtual_default);
+        assert_eq!(followed.id().unwrap(), virtual_default.id().unwrap());
+    }
+
     #[test]
     fn an_output_in_exclusive_mode_is_explained_in_words() {
         let busy = failed(ErrorKind::DeviceBusy.into());
         assert!(matches!(busy, OpenError::Failed(reason) if reason.contains("exclusive mode")));
         let changed = in_words(&ErrorKind::StreamInvalidated.into());
         assert_eq!(changed, "the output device changed");
+        let gone = in_words(&ErrorKind::DeviceNotAvailable.into());
+        assert_eq!(gone, "the output device went away");
     }
 
     #[test]

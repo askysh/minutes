@@ -1,10 +1,46 @@
 //! Tells the user about changes in system-audio capture.
 
 use super::engine::Notice;
+use crate::microphone_recovery::log_lost_part;
+use chrono::{DateTime, Local};
+use std::cell::Cell;
+
+/// Reports the notices of one capture, and the parts that have no call side.
+#[derive(Default)]
+pub(super) struct Reporter {
+    lost_since: Cell<Option<DateTime<Local>>>,
+}
+
+impl Reporter {
+    pub(super) fn report(&self, notice: &Notice) {
+        match notice {
+            Notice::Interrupted { .. } | Notice::NoOutputDevice | Notice::Lost { .. } => {
+                let since = self.lost_since.get().unwrap_or_else(Local::now);
+                self.lost_since.set(Some(since));
+            }
+            Notice::Following { .. } => self.end_lost_part(),
+            _ => {}
+        }
+        say(notice);
+    }
+
+    fn end_lost_part(&self) {
+        if let Some(from) = self.lost_since.take() {
+            log_lost_part("call", from);
+        }
+    }
+}
+
+/// The recording can end while no output works.
+impl Drop for Reporter {
+    fn drop(&mut self) {
+        self.end_lost_part();
+    }
+}
 
 /// Say what happened in the terminal, in the trace, and in the log file. The
 /// desktop app has only the log file.
-pub(super) fn report(notice: &Notice) {
+fn say(notice: &Notice) {
     let (level, step, message) = match notice {
         Notice::Interrupted { reason } => (
             "warn",
@@ -29,12 +65,12 @@ pub(super) fn report(notice: &Notice) {
         Notice::Lost { reason } => (
             "error",
             "system_audio_lost",
-            format!("System audio cannot be recorded now: {reason}. The call side of the recording is silent. The microphone is still recorded, and Minutes keeps trying."),
+            format!("System audio cannot be recorded now: {reason}. The call side of the recording is silent until it works again. Minutes keeps trying."),
         ),
         Notice::CommunicationsLost { reason } => (
             "error",
             "system_audio_communications_lost",
-            format!("The Windows communications device cannot be recorded: {reason}. A call that plays there is missing from the recording. The default output device is still recorded."),
+            format!("The Windows communications device cannot be recorded: {reason}. A call that plays there is missing from the recording. Minutes keeps trying."),
         ),
         Notice::Overruns { count } => (
             "warn",

@@ -2,7 +2,7 @@ use crate::error::CaptureError;
 use crate::microphone_clock::MicrophoneClock;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -254,6 +254,8 @@ pub struct AudioStream {
     pub sample_rate: u32,
     /// Name of the audio input device being used.
     pub device_name: String,
+    device_id: Option<cpal::DeviceId>,
+    packets: Arc<AtomicU64>,
 }
 
 impl AudioStream {
@@ -261,35 +263,42 @@ impl AudioStream {
     /// Returns a stream handle with a channel receiver for audio chunks.
     /// Chunks arrive at ~10Hz (100ms each at 16kHz = 1600 samples).
     pub fn start(device_override: Option<&str>) -> Result<Self, CaptureError> {
-        Self::open(device_override, None)
+        let host = crate::capture::cached_default_host();
+        let device = crate::capture::select_input_device(host, device_override)?;
+        Self::open(&device, None)
     }
 
     /// Like `start`, but silence takes the place of audio that the device lost. Use
-    /// it when another source of the recording is placed by the clock.
-    pub(crate) fn start_on_clock(device_override: Option<&str>) -> Result<Self, CaptureError> {
-        Self::open(device_override, Some(MicrophoneClock::new()))
+    /// it when another source of the recording is placed by the clock. With `grid`,
+    /// the chunks begin a whole number of chunks after that time.
+    pub(crate) fn start_on_clock(
+        device: &cpal::Device,
+        grid: Option<Instant>,
+    ) -> Result<Self, CaptureError> {
+        Self::open(device, Some(MicrophoneClock::new(grid)))
     }
 
     fn open(
-        device_override: Option<&str>,
+        device: &cpal::Device,
         mut clock: Option<MicrophoneClock>,
     ) -> Result<Self, CaptureError> {
-        let host = crate::capture::cached_default_host();
-        let device = crate::capture::select_input_device(host, device_override)?;
-
         // Bounded channel: 64 chunks = ~6.4 seconds of buffered audio.
         let (tx, rx): (Sender<AudioChunk>, Receiver<AudioChunk>) = bounded(64);
 
         let stop = Arc::new(AtomicBool::new(false));
         let err_flag = Arc::new(AtomicBool::new(false));
 
+        let packets = Arc::new(AtomicU64::new(0));
+        let packet_count = Arc::clone(&packets);
+
         let mut accumulator = ChunkAccumulator::new();
 
         let (stream, device_name, config) = crate::resample::build_resampled_input_stream(
-            &device,
+            device,
             &stop,
             &err_flag,
             move |resampled: &[f32]| {
+                packet_count.fetch_add(1, Ordering::Relaxed);
                 let mut emit = |index, samples: Vec<f32>| {
                     let rms = compute_rms(&samples);
                     let level = (rms * 2000.0).min(100.0) as u32;
@@ -324,6 +333,8 @@ impl AudioStream {
             receiver: rx,
             sample_rate: 16000,
             device_name,
+            device_id: cpal::traits::DeviceTrait::id(device).ok(),
+            packets,
         })
     }
 
@@ -336,6 +347,24 @@ impl AudioStream {
     /// Stop the audio stream.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl crate::microphone_recovery::Microphone for AudioStream {
+    fn has_error(&self) -> bool {
+        self.has_error()
+    }
+
+    fn packets(&self) -> u64 {
+        self.packets.load(Ordering::Relaxed)
+    }
+
+    fn id(&self) -> Option<&cpal::DeviceId> {
+        self.device_id.as_ref()
+    }
+
+    fn name(&self) -> &str {
+        &self.device_name
     }
 }
 

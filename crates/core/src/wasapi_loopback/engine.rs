@@ -10,8 +10,9 @@ use crate::streaming::{compute_rms, AudioChunk, ChunkAccumulator, SourceRole};
 use crate::system_audio_backend::AudioSink;
 use std::time::{Duration, Instant};
 
-/// Pause before a device is tried again after it was given up.
-const LOST_RETRY: Duration = Duration::from_secs(10);
+/// Pause before a device is tried again after it was given up. A device can come
+/// back at any time, so this is no longer than the pause between other attempts.
+const LOST_RETRY: Duration = Duration::from_secs(1);
 
 /// News from a stream.
 pub(crate) enum LoopbackEvent {
@@ -161,7 +162,7 @@ impl LoopbackEngine {
         match self.default.poll(now) {
             Some(Ok(stream)) => opens.push(stream),
             Some(Err(GaveUp)) => {
-                // The microphone still records, so the recording goes on.
+                // The microphone may still record, so the recording goes on.
                 self.default.recovery.start_over(now + LOST_RETRY);
                 self.interrupted = true;
                 if !std::mem::replace(&mut self.default_lost, true) {
@@ -202,6 +203,20 @@ impl LoopbackEngine {
                 count: self.overruns,
             });
         }
+    }
+
+    /// The attempts to open this role that failed since a stream last worked.
+    pub(crate) fn failures(&self, role: Role) -> u32 {
+        match role {
+            Role::Default => self.default.recovery.failures(),
+            Role::Communications => self.communications.recovery.failures(),
+        }
+    }
+
+    /// Whether `stream` is open and in use.
+    pub(crate) fn is_running(&mut self, stream: StreamId) -> bool {
+        let recovery = &self.lane(stream).recovery;
+        recovery.is_current(stream.generation) && matches!(recovery.phase(), Phase::Running { .. })
     }
 
     /// The state of the default device.

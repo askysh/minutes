@@ -257,6 +257,8 @@ pub mod watch;
 #[cfg(feature = "streaming")]
 mod microphone_clock;
 #[cfg(feature = "streaming")]
+mod microphone_recovery;
+#[cfg(feature = "streaming")]
 pub mod streaming;
 #[cfg(feature = "streaming")]
 pub mod vad;

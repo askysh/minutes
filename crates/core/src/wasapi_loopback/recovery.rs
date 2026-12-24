@@ -4,10 +4,9 @@
 //! stream then reports a second, late error. Each stream therefore has a
 //! generation number, and only news from the current generation counts.
 //!
-//! `capture.rs` has its own recovery above this one. It restarts the microphone
-//! as well, and it ends the recording when that fails. So this type asks for that
-//! only when an output device exists and capture from it keeps failing. With no
-//! output device there is no call audio to lose, so it waits for one instead.
+//! Nothing here ends a recording. After a time a device counts as lost, which the
+//! user must know, and the engine then starts over. With no output device there is
+//! no call audio to lose, so that is not the same as a device that fails.
 
 use std::time::{Duration, Instant};
 
@@ -23,7 +22,10 @@ const START_BUDGET: Duration = Duration::from_secs(5);
 const STABLE: Duration = Duration::from_secs(2);
 
 const FIRST_RETRY: Duration = Duration::from_millis(100);
-const SLOWEST_RETRY: Duration = Duration::from_secs(2);
+const SLOWEST_RETRY: Duration = Duration::from_secs(1);
+
+/// An open call that takes longer hangs inside Windows, and a new one may work.
+const HANGS: Duration = Duration::from_secs(4);
 const DEVICE_CHECK: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +58,7 @@ pub(crate) struct Recovery {
     trouble_since: Option<Instant>,
     failures: u32,
     budget: Duration,
+    opening_since: Instant,
 }
 
 impl Recovery {
@@ -66,11 +69,17 @@ impl Recovery {
             trouble_since: Some(now),
             failures: 0,
             budget: START_BUDGET,
+            opening_since: now,
         }
     }
 
     pub(crate) fn phase(&self) -> Phase {
         self.phase
+    }
+
+    /// The attempts that failed since a stream last worked.
+    pub(crate) fn failures(&self) -> u32 {
+        self.failures
     }
 
     pub(crate) fn is_current(&self, generation: u64) -> bool {
@@ -135,10 +144,16 @@ impl Recovery {
             self.phase = Phase::Lost;
             return Some(Step::GiveUp);
         }
+        if self.phase == Phase::Opening
+            && now.saturating_duration_since(self.opening_since) >= HANGS
+        {
+            self.retry_later(now);
+        }
         match self.phase {
             Phase::Waiting { until } | Phase::WithoutDevice { until } if now >= until => {
                 self.generation += 1;
                 self.phase = Phase::Opening;
+                self.opening_since = now;
                 // An open call that never returns must run out of time as well.
                 self.trouble_since.get_or_insert(now);
                 Some(Step::Open(self.generation))

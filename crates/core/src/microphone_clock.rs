@@ -30,6 +30,9 @@ const ASLEEP: Duration = Duration::from_secs(10);
 const SILENT: f32 = 0.002;
 
 pub(crate) struct MicrophoneClock {
+    /// The first sample goes to its place in a chunk that begins a whole number of
+    /// chunks after this time.
+    grid: Option<Instant>,
     /// When sample zero was captured, and the last callback.
     running: Option<(Instant, Instant)>,
     written: i64,
@@ -40,8 +43,9 @@ pub(crate) struct MicrophoneClock {
 }
 
 impl MicrophoneClock {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(grid: Option<Instant>) -> Self {
         Self {
+            grid,
             running: None,
             written: 0,
             behind: VecDeque::with_capacity(64),
@@ -54,6 +58,14 @@ impl MicrophoneClock {
         let count = samples.len() as i64;
         let length = Duration::from_micros(count.unsigned_abs() * 1_000_000 / 16_000);
         let start = now.checked_sub(length).unwrap_or(now);
+        if let Some(grid) = self.grid.take() {
+            let into_chunk = start.saturating_duration_since(grid).as_micros() % 100_000;
+            let missing = into_chunk as i64 * SAMPLES_PER_SECOND / 1_000_000;
+            let origin = start.checked_sub(Duration::from_micros(into_chunk as u64));
+            self.running = Some((origin.unwrap_or(start), now));
+            self.written = missing + count;
+            return missing as usize;
+        }
         let (mut origin, last) = *self.running.get_or_insert((start, now));
         let pause = now.saturating_duration_since(last);
         if pause >= ASLEEP {
@@ -127,7 +139,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 start: Instant::now(),
-                clock: MicrophoneClock::new(),
+                clock: MicrophoneClock::new(None),
                 written: 0,
                 inserted: Vec::new(),
             }
@@ -216,6 +228,18 @@ mod tests {
         }
         assert_eq!(microphone.inserted, [(5_010, 2_000)]);
         assert_eq!(microphone.behind_ms(10_000), 0);
+    }
+
+    #[test]
+    fn a_microphone_that_joins_begins_inside_the_chunk_of_the_call_side() {
+        let mut microphone = Microphone::new();
+        let call_side = microphone.start;
+        microphone.clock = MicrophoneClock::new(Some(call_side));
+        for index in 0..500 {
+            microphone.packet(5_240 + index * 10, 0.1);
+        }
+        assert_eq!(microphone.inserted, [(5_240, 30)]);
+        assert_eq!(microphone.behind_ms(10_230 - 5_200), 0);
     }
 
     #[test]

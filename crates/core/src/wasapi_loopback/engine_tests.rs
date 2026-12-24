@@ -486,6 +486,31 @@ fn a_lost_default_is_tried_again_until_it_works() {
 }
 
 #[test]
+fn a_device_that_works_again_is_heard_soon_no_matter_how_long_it_failed() {
+    let mut session = Session::running();
+    let mut last = default(1);
+    for failing_ms in [300, 2_900, 15_500, 47_000, 100, 200_000] {
+        session.fail(last);
+        let works_again = session.now_ms + failing_ms;
+        while session.now_ms < works_again {
+            last = session.last_open(Role::Default);
+            session.refuse(last);
+            session.idle(TICK_MS);
+        }
+        let tried = session.last_open(Role::Default);
+        while session.last_open(Role::Default) == tried {
+            session.idle(TICK_MS);
+        }
+        let waited = session.now_ms - works_again;
+        assert!(waited <= 1_100, "{waited} ms after {failing_ms} ms");
+        last = session.last_open(Role::Default);
+        session.open(last, "Headphones");
+        session.play(last, 3_000, 0.5);
+    }
+    session.assert_even_chunks();
+}
+
+#[test]
 fn only_overruns_that_lost_audio_are_counted() {
     let mut session = Session::running();
     let overrun = |session: &mut Session, stream| {
