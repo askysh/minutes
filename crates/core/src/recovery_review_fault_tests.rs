@@ -83,7 +83,6 @@ fn defect_a_microphone_that_sends_nothing_at_first() {
 }
 
 #[test]
-#[ignore = "open defect in 25973a4a: the end waits for the candidate to close"]
 fn defect_stop_while_a_better_microphone_with_a_hung_driver_is_on_trial() {
     let report = run_reporting("in-person/3000/better-hangs-on-close/900");
     assert!(report.stop_ms < 6_000, "{} ms", report.stop_ms);
@@ -91,7 +90,6 @@ fn defect_stop_while_a_better_microphone_with_a_hung_driver_is_on_trial() {
 
 #[cfg(feature = "streaming")]
 #[test]
-#[ignore = "open defect in 25973a4a: the end waits for the candidate to close"]
 fn defect_stop_of_a_call_while_a_better_microphone_with_a_hung_driver_is_on_trial() {
     let report = run_reporting("call/3000/better-hangs-on-close/900");
     assert!(report.stop_ms < 6_000, "{} ms", report.stop_ms);
@@ -99,7 +97,6 @@ fn defect_stop_of_a_call_while_a_better_microphone_with_a_hung_driver_is_on_tria
 
 /// The threads that open devices have a limit. The threads that close them do not.
 #[test]
-#[ignore = "open defect in 25973a4a: closing has no thread limit"]
 fn defect_a_device_that_dies_and_hangs_on_close_collects_threads() {
     let report = run_reporting("in-person/1000/flapping-hangs-on-close/12000");
     println!("{} streams hang in their close", report.closing);
@@ -524,12 +521,7 @@ mod mixer {
             name: "tap".into(),
             output: None,
             plays: Some(plays),
-            idle: std::cell::Cell::new(IdleTime {
-                packets: 0,
-                polls: 0,
-                checked: Instant::now(),
-                something_plays: true,
-            }),
+            quiet: std::cell::RefCell::new(Quiet::new()),
             first_audio: None,
         };
         (side, packets)
@@ -552,12 +544,11 @@ mod mixer {
     /// The other app stops its sound a moment after the tap has sent its last packet. No
     /// audio is lost, and no log line may say so.
     #[test]
-    #[ignore = "open defect in 25973a4a: the log reports lost audio when a sound ends"]
     fn defect_the_end_of_a_sound_is_no_lost_part() {
         let folder = tempfile::tempdir().unwrap();
         if std::env::var("REVIEW_LOG").is_err() {
             let output = crate::engine_process::command(std::env::current_exe().unwrap())
-                .args(["--exact", "--ignored", "--nocapture"])
+                .args(["--exact", "--nocapture"])
                 .arg("capture::recovery_review_fault_tests::mixer::defect_the_end_of_a_sound_is_no_lost_part")
                 .env("REVIEW_LOG", "1")
                 .env("HOME", folder.path())
@@ -592,7 +583,6 @@ mod mixer {
     /// Core Audio is asked on the thread of the recording loop. If that call hangs, both
     /// sides stop, and so does the stop.
     #[test]
-    #[ignore = "open defect in 25973a4a: a question to Core Audio runs in the loop"]
     fn defect_the_loop_does_not_wait_for_the_question_whether_something_plays() {
         let (side, _) = tap(|| {
             std::thread::sleep(Duration::from_secs(3));

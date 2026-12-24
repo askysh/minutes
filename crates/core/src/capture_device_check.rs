@@ -223,11 +223,11 @@ impl Rig for Call {
         if let Some(retired) = self.microphone.poll(&mut self.voice, self.origin, now) {
             self.slots
                 .change_microphone(retired.as_ref(), None, || false);
-            drop_in_background(retired);
+            self.microphone.close(retired);
         }
         if let Some(retired) = self.call_recovery.poll(&mut self.call, self.origin, now) {
             self.slots.change_call_side(retired.as_ref());
-            drop_in_background(retired);
+            self.call_recovery.close(retired);
         }
         let (no_voice, no_call) = (crossbeam_channel::never(), crossbeam_channel::never());
         let voice = self

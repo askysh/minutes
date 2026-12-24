@@ -10,8 +10,8 @@ use std::time::Instant;
 #[cfg(feature = "streaming")]
 use crate::microphone_clock::CHUNK_AGE;
 use crate::microphone_recovery::{
-    drop_in_background, stand_in, Microphone, MicrophoneRecovery, MicrophoneSource, Side, BREAK,
-    NO_FIRST_AUDIO, PATIENCE,
+    stand_in, Microphone, MicrophoneRecovery, MicrophoneSource, Side, BREAK, NO_FIRST_AUDIO,
+    PATIENCE,
 };
 #[cfg(feature = "streaming")]
 use crate::streaming::{AudioChunk, AudioStream};
@@ -1043,7 +1043,6 @@ impl CaptureWriteQueue {
 static INPUT_SHUTDOWNS: std::sync::LazyLock<Arc<std::sync::atomic::AtomicUsize>> =
     std::sync::LazyLock::new(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
 
-#[cfg(any(target_os = "macos", test))]
 fn retire_resource_with_timeout<T: Send + 'static>(
     resource: T,
     pending: Arc<std::sync::atomic::AtomicUsize>,
@@ -1056,10 +1055,16 @@ fn retire_resource_with_timeout<T: Send + 'static>(
         }
     }
     pending.fetch_add(1, Ordering::AcqRel);
-    let worker = std::thread::spawn(move || {
-        let _retiring = RetirementGuard(pending);
-        drop(resource);
+    let retiring = RetirementGuard(pending);
+    // Without a thread the device stays open. To close it here could hang.
+    let resource = std::mem::ManuallyDrop::new(resource);
+    let worker = std::thread::Builder::new().spawn(move || {
+        let _retiring = retiring;
+        drop(std::mem::ManuallyDrop::into_inner(resource));
     });
+    let Ok(worker) = worker else {
+        return false;
+    };
     let deadline = Instant::now() + timeout;
     while !worker.is_finished() {
         if Instant::now() >= deadline {
@@ -1070,7 +1075,6 @@ fn retire_resource_with_timeout<T: Send + 'static>(
     worker.join().is_ok()
 }
 
-#[cfg(target_os = "macos")]
 fn retire_capture_resource<T: Send + 'static>(resource: T) {
     if !retire_resource_with_timeout(
         resource,
@@ -1086,11 +1090,6 @@ fn retire_capture_resource<T: Send + 'static>(resource: T) {
         }))
         .ok();
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn retire_capture_resource<T>(resource: T) {
-    drop(resource);
 }
 
 struct CaptureWriterPump {
@@ -1382,7 +1381,7 @@ fn follow_microphones(
         if let Some(retired) = &retired {
             retired.gate.close();
         }
-        drop_in_background(retired);
+        recovery.close(retired);
         if let Some(input) = input {
             input.gate.open.store(true, Ordering::SeqCst);
             return true;
@@ -2350,18 +2349,52 @@ struct CallSide {
     output: Option<cpal::DeviceId>,
     /// Says whether something plays, for a side that sends nothing while nothing does.
     plays: Option<fn() -> bool>,
-    idle: std::cell::Cell<IdleTime>,
+    quiet: std::cell::RefCell<Quiet>,
     first_audio: Option<Instant>,
 }
 
+/// Finds out why a side sends nothing.
 #[cfg(feature = "streaming")]
-#[derive(Clone, Copy)]
-struct IdleTime {
+struct Quiet {
     packets: u64,
-    /// Polls with nothing to hear. They count as packets, because that is no fault.
-    polls: u64,
-    checked: Instant,
-    something_plays: bool,
+    /// When the last packet came.
+    since: Instant,
+    /// The question goes to the audio system, and that can hang.
+    asking: crate::background_open::BackgroundOpen<bool>,
+    nothing_plays: bool,
+}
+
+#[cfg(feature = "streaming")]
+impl Quiet {
+    fn new() -> Self {
+        Self {
+            packets: 0,
+            since: Instant::now(),
+            asking: crate::background_open::BackgroundOpen::new(),
+            nothing_plays: false,
+        }
+    }
+
+    fn rests(&mut self, packets: u64, plays: fn() -> bool) -> bool {
+        // Audio comes ten times per second or more, so this is no jitter. The answer must
+        // be there before `BREAK`, or a sound that ends looks like lost audio.
+        const SOON: std::time::Duration = std::time::Duration::from_millis(100);
+        const LATER: std::time::Duration = std::time::Duration::from_millis(500);
+        if packets != self.packets {
+            self.packets = packets;
+            self.since = Instant::now();
+            self.nothing_plays = false;
+        }
+        let pause = if self.nothing_plays { LATER } else { SOON };
+        let ask = (self.since.elapsed() >= SOON).then_some(pause);
+        let answer = self
+            .asking
+            .poll(Instant::now(), ask, |_| move || Ok(plays()));
+        if let Some(answer) = answer {
+            self.nothing_plays = ask.is_some() && answer.is_ok_and(|plays| !plays);
+        }
+        self.nothing_plays
+    }
 }
 
 #[cfg(feature = "streaming")]
@@ -2381,12 +2414,7 @@ impl CallSide {
                 .follows_output()
                 .then_some(crate::system_audio_backend::something_plays),
             output,
-            idle: std::cell::Cell::new(IdleTime {
-                packets: 0,
-                polls: 0,
-                checked: Instant::now(),
-                something_plays: true,
-            }),
+            quiet: std::cell::RefCell::new(Quiet::new()),
             first_audio: None,
         }
     }
@@ -2399,22 +2427,16 @@ impl Microphone for CallSide {
     }
 
     fn packets(&self) -> u64 {
-        const CHECK: std::time::Duration = std::time::Duration::from_millis(500);
-        let mut idle = self.idle.get();
-        match self.stream.packets() {
+        self.stream.packets().unwrap_or_default()
+    }
+
+    fn rests(&self) -> bool {
+        match (self.stream.packets(), self.plays) {
             // This backend does not count, and it reports its own errors.
-            None => idle.polls += 1,
-            Some(packets) if packets != idle.packets => idle.packets = packets,
-            Some(_) => {
-                if let Some(plays) = self.plays.filter(|_| idle.checked.elapsed() >= CHECK) {
-                    idle.checked = Instant::now();
-                    idle.something_plays = plays();
-                }
-                idle.polls += u64::from(!idle.something_plays);
-            }
+            (None, _) => true,
+            (Some(packets), Some(plays)) => self.quiet.borrow_mut().rests(packets, plays),
+            (Some(_), None) => false,
         }
-        self.idle.set(idle);
-        idle.packets + idle.polls
     }
 
     fn id(&self) -> Option<&cpal::DeviceId> {
@@ -2693,14 +2715,14 @@ fn record_to_wav_dual_source(
         if let Some(retired) = microphone.poll(&mut voice_stream, system_origin, Instant::now()) {
             let origin = voice_stream.as_ref().map(|_| system_origin);
             slots.change_microphone(retired.as_ref(), origin, crate::streaming::is_mic_muted);
-            drop_in_background(retired);
+            microphone.close(retired);
             safety_guard.extend();
         }
         if !on_clock {
             let changed = call_recovery.poll(&mut call_side, system_origin, Instant::now());
             if let Some(retired) = changed {
                 slots.change_call_side(retired.as_ref());
-                drop_in_background(retired);
+                call_recovery.close(retired);
                 safety_guard.extend();
             }
         } else if call_side.as_ref().is_some_and(Microphone::has_error) {
@@ -2708,8 +2730,10 @@ fn record_to_wav_dual_source(
             // they start together.
             let retired = voice_stream.take();
             slots.change_microphone(retired.as_ref(), None, crate::streaming::is_mic_muted);
-            drop_in_background(retired);
-            let retired = call_side.take().expect("call side").chunks;
+            microphone.close(retired);
+            let retired_side = call_side.take().expect("call side");
+            let retired = retired_side.chunks.clone();
+            call_recovery.close(retired_side);
             let (system_tx, system_rx) = slots.begin_next_generation(
                 crossbeam_channel::never(),
                 retired,
@@ -2904,7 +2928,6 @@ pub fn record_to_wav_with_lifecycle(
     config: &Config,
     started_context: Option<RecordingStartedContext>,
 ) -> Result<(), CaptureError> {
-    #[cfg(target_os = "macos")]
     if INPUT_SHUTDOWNS.load(Ordering::Acquire) != 0 {
         return Err(CaptureError::CaptureOwnerBusy);
     }
@@ -6022,8 +6045,8 @@ mod tests {
         use crate::system_audio_backend::{
             RouteDescription, StreamHandle, SystemAudioStreamHandle,
         };
-        struct Quiet;
-        impl SystemAudioStreamHandle for Quiet {
+        struct QuietTap;
+        impl SystemAudioStreamHandle for QuietTap {
             fn has_error(&self) -> bool {
                 false
             }
@@ -6037,23 +6060,25 @@ mod tests {
                 Some(5)
             }
         }
-        for (plays, moves) in [((|| true) as fn() -> bool, false), (|| false, true)] {
-            let long_ago = Instant::now() - std::time::Duration::from_secs(1);
+        for (plays, rests) in [((|| true) as fn() -> bool, false), (|| false, true)] {
             let side = CallSide {
-                stream: StreamHandle::new(Quiet),
+                stream: StreamHandle::new(QuietTap),
                 chunks: crossbeam_channel::never(),
                 name: "tap".into(),
                 output: None,
                 plays: Some(plays),
-                idle: std::cell::Cell::new(IdleTime {
-                    packets: 5,
-                    polls: 0,
-                    checked: long_ago,
-                    something_plays: true,
-                }),
+                quiet: std::cell::RefCell::new(Quiet::new()),
                 first_audio: None,
             };
-            assert_eq!(side.packets() < side.packets(), moves);
+            let begin = Instant::now();
+            while side.rests() != rests || begin.elapsed().as_millis() < 300 {
+                assert!(
+                    begin.elapsed().as_secs() < 20,
+                    "something plays: {}",
+                    !rests
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
     }
 

@@ -6,6 +6,7 @@
 //! stopped, so their number has a limit.
 
 use crate::error::CaptureError;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -70,10 +71,28 @@ impl ThreadLimit {
         self.started = Some(now);
         Some(Arc::clone(&self.threads))
     }
+
+    /// Closes a device on a thread of its own, because that can take long as well. The
+    /// thread counts, so with too many of them no more devices are opened. It must not
+    /// wait for a permit, because an open device can keep another one from working.
+    pub(crate) fn close<T: Send + 'static>(&self, resource: T) {
+        let permit = Arc::clone(&self.threads);
+        let resource = ManuallyDrop::new(resource);
+        let spawned = std::thread::Builder::new()
+            .name("minutes-audio-close".into())
+            .spawn(move || {
+                let _permit = permit;
+                drop(ManuallyDrop::into_inner(resource));
+            });
+        if let Err(error) = spawned {
+            // The device stays open. To close it here could stop the recording.
+            tracing::warn!(%error, "no thread to close an audio device");
+        }
+    }
 }
 
 /// Repeats a call until it works. Each attempt runs on a new thread.
-pub(crate) struct BackgroundOpen<T> {
+pub(crate) struct BackgroundOpen<T: Send + 'static> {
     running: Vec<Attempt<T>>,
     limit: ThreadLimit,
     ended: Option<Instant>,
@@ -115,6 +134,20 @@ impl<T: Send + 'static> BackgroundOpen<T> {
         self.failures
     }
 
+    /// See `ThreadLimit::close`.
+    pub(crate) fn close<U: Send + 'static>(&self, resource: U) {
+        self.limit.close(resource);
+    }
+
+    /// An attempt can have an open device already, and nobody has taken it yet.
+    fn close_attempts(&mut self) {
+        let done = |attempt: &Attempt<T>| attempt.thread.is_finished();
+        if self.running.iter().any(done) {
+            self.limit.close(std::mem::take(&mut self.running));
+        }
+        self.running.clear();
+    }
+
     /// Returns the result of a finished attempt. Starts the next one when `retry` is
     /// set and has passed. `open` gets the number of failures before this attempt.
     ///
@@ -139,7 +172,7 @@ impl<T: Send + 'static> BackgroundOpen<T> {
             });
             if result.is_ok() {
                 // Nobody waits for the others. Each one closes what it still opens.
-                self.running.clear();
+                self.close_attempts();
                 self.ended = Some(now);
             } else if !attempt.late {
                 self.failed_with(self.failures + 1, now);
@@ -191,6 +224,12 @@ impl<T: Send + 'static> BackgroundOpen<T> {
     pub(crate) fn is_busy(&self) -> bool {
         let mut running = self.running.iter();
         running.any(|attempt| !attempt.late && !attempt.thread.is_finished())
+    }
+}
+
+impl<T: Send + 'static> Drop for BackgroundOpen<T> {
+    fn drop(&mut self) {
+        self.close_attempts();
     }
 }
 

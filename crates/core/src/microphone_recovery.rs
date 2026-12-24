@@ -153,6 +153,10 @@ pub(crate) trait Microphone: Send + 'static {
     fn packets(&self) -> u64;
     fn id(&self) -> Option<&cpal::DeviceId>;
     fn name(&self) -> &str;
+    /// It sends nothing now, and that is no fault.
+    fn rests(&self) -> bool {
+        false
+    }
     /// When the first audio was captured, if the microphone knows it.
     fn first_audio(&self) -> Option<Instant> {
         None
@@ -237,7 +241,7 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
         // The origin moves when the computer slept. Audio from before has no place then.
         let stale = |candidate: &mut Candidate<_>| candidate.opened_for != origin;
         if let Some(candidate) = self.candidate.take_if(stale) {
-            drop_in_background(candidate.microphone);
+            self.close(candidate.microphone);
             self.opening.start_over();
         }
         if let Some(microphone) = current {
@@ -248,7 +252,7 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
                     if !next.microphone.has_error() {
                         return self.adopt(next.microphone, current, now);
                     }
-                    drop_in_background(next.microphone);
+                    self.close(next.microphone);
                 }
                 return Some(current.take());
             }
@@ -281,7 +285,7 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
         })?;
         match result {
             Ok((microphone, opened_for)) if opened_for != origin => {
-                drop_in_background(microphone);
+                self.close(microphone);
                 self.opening.start_over();
                 None
             }
@@ -297,7 +301,7 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
                     None
                 }
                 _ => {
-                    drop_in_background(microphone);
+                    self.close(microphone);
                     None
                 }
             },
@@ -313,6 +317,12 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
                 None
             }
         }
+    }
+
+    /// Closes a device that is not in use any more. That can take half a second with a
+    /// Bluetooth microphone, and it can hang, so nothing waits for it.
+    pub(crate) fn close<T: Send + 'static>(&self, device: T) {
+        self.opening.close(device);
     }
 
     fn ask_for_the_preferred_device(&mut self, now: Instant) {
@@ -341,15 +351,15 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
     ) -> Option<Option<S::Microphone>> {
         let microphone = &candidate.microphone;
         let failed = microphone.has_error();
-        let packets = microphone.packets();
+        let sends = microphone.packets() > candidate.packets || microphone.rests();
         if wanted && !failed && now.saturating_duration_since(candidate.since) < TRIAL {
             self.candidate = Some(candidate);
             return None;
         }
-        if wanted && !failed && packets > candidate.packets {
+        if wanted && !failed && sends {
             return self.adopt(candidate.microphone, current, now);
         }
-        drop_in_background(candidate.microphone);
+        self.close(candidate.microphone);
         if wanted {
             self.move_later(now);
         }
@@ -386,6 +396,7 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
         let packets = microphone.packets();
         // Nothing arrives while the computer sleeps, and that is no fault.
         let slept = now.saturating_duration_since(self.polled) >= NO_AUDIO;
+        let rests = packets == self.heard.0 && microphone.rests();
         // At the last poll there was still nothing new, so this much is no jitter.
         let (heard, last_audio) = self.heard;
         let silent = self.polled.saturating_duration_since(last_audio);
@@ -394,7 +405,7 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
             log_lost_part(self.source.side(), from, Local::now(), None);
         }
         self.polled = now;
-        if slept || packets != self.heard.0 {
+        if slept || rests || packets != self.heard.0 {
             self.heard = (packets, now);
         }
         let limit = if packets == 0 {
@@ -454,15 +465,13 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
 /// The recording can end while no microphone works.
 impl<S: MicrophoneSource> Drop for MicrophoneRecovery<S> {
     fn drop(&mut self) {
+        if let Some(candidate) = self.candidate.take() {
+            self.close(candidate.microphone);
+        }
         if let Some(from) = self.lost_since.take() {
             log_lost_part(self.source.side(), from, Local::now(), None);
         }
     }
-}
-
-/// Closing a Bluetooth microphone can take half a second, and nothing may wait.
-pub(crate) fn drop_in_background<T: Send + 'static>(resource: T) {
-    std::thread::spawn(move || drop(resource));
 }
 
 #[cfg(test)]
