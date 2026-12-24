@@ -5,6 +5,16 @@ All notable changes to whisper-guard will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **`strip_foreign_script` no longer removes speech from bilingual calls.** Latin
+  and the Indic scripts are never foreign to each other now. Before, a call with
+  70% or more English lines lost every line in Devanagari, Tamil and the other
+  Indic scripts, and a mostly Hindi call lost its English lines. Lines in CJK,
+  Cyrillic and other unrelated scripts are still removed.
+
 ## [0.3.4] - 2026-12-01
 
 ### Fixed
