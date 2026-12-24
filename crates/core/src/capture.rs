@@ -1891,12 +1891,22 @@ struct DualSourceSlots {
     clock_origin: Option<Instant>,
     /// Slots that passed before the microphone sent its first sample.
     voice_delay: u64,
-    /// The sides are opened again one by one, and the clock says where they go on.
-    by_time: bool,
+    /// The sides are opened again one by one, and the clock says where they go on. This
+    /// is the time when both had started.
+    by_time: Option<Instant>,
     /// The clock of this system goes on while the computer sleeps, as on Windows.
     counts_sleep: bool,
     checked: Option<Instant>,
 }
+
+/// The tap of macOS sends its first audio when something plays, and that can be a minute
+/// after the microphone. The clock says where such a late call side begins.
+#[cfg(feature = "streaming")]
+const LATE_START: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// After this time, the microphone is written without waiting for the call side.
+#[cfg(feature = "streaming")]
+const QUIET_START: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(feature = "streaming")]
 impl DualSourceSlots {
@@ -1905,7 +1915,7 @@ impl DualSourceSlots {
         if mic_muted {
             chunk.samples.fill(0.0);
         }
-        if self.by_time {
+        if self.by_time.is_some() {
             self.skip_sleep(chunk.timestamp);
             let slot = self.voice.place(&chunk, self.slot_at(chunk.timestamp));
             return self.queue_by_time(slot, chunk, |slots| &mut slots.voice);
@@ -1925,8 +1935,11 @@ impl DualSourceSlots {
     }
 
     fn queue_system(&mut self, chunk: AudioChunk) {
-        if self.by_time {
+        if let Some(started) = self.by_time {
             self.skip_sleep(chunk.timestamp);
+            let first = self.system.heard.is_none() && self.system.last.is_none();
+            let late = chunk.timestamp.saturating_duration_since(started);
+            self.system.joins |= first && late > LATE_START + CHUNK_AGE;
             let slot = self.system.place(&chunk, self.slot_at(chunk.timestamp));
             return self.queue_by_time(slot, chunk, |slots| &mut slots.system);
         }
@@ -1962,7 +1975,7 @@ impl DualSourceSlots {
         is_mic_muted: impl Fn() -> bool,
     ) -> bool {
         let [voice, system] = [voice_rx, system_rx].map(|side| side.try_iter().collect::<Vec<_>>());
-        if self.by_time {
+        if self.by_time.is_some() {
             for newest in [voice.last(), system.last()].into_iter().flatten() {
                 self.skip_sleep(newest.timestamp);
             }
@@ -2048,13 +2061,13 @@ impl DualSourceSlots {
 
     /// Which slots are complete now, and which are at the end when `ended` is set.
     fn complete_slot(&mut self, now: Instant, ended: bool) -> Option<u64> {
-        if !self.by_time {
+        let Some(started) = self.by_time else {
             return if ended {
                 self.last_slot()
             } else {
                 self.safe_slot()
             };
-        }
+        };
         self.skip_sleep(now);
         let live = [&self.voice, &self.system].map(|side| side.is_live(now));
         // A side that was never there yet is only slow to start.
@@ -2062,7 +2075,8 @@ impl DualSourceSlots {
         match live {
             [false, false] if ended => self.slot_at(now).max(self.last_slot()),
             _ if ended => self.last_slot(),
-            _ if starts(&self.voice) || starts(&self.system) => None,
+            _ if starts(&self.voice) => None,
+            _ if starts(&self.system) && now < started + QUIET_START => None,
             [true, true] => self.safe_slot(),
             // The first audio of a side that comes back is older, see `JOIN_CHUNKS`.
             [true, false] => self.voice.last?.checked_sub(JOIN_CHUNKS as u64 + 3),
@@ -2085,7 +2099,7 @@ impl DualSourceSlots {
     }
 
     fn safe_slot(&self) -> Option<u64> {
-        if self.voice_missing && !self.by_time {
+        if self.voice_missing && self.by_time.is_none() {
             // The first audio of a new microphone is a little older than the call side.
             return Some(self.system.last?.saturating_sub(3));
         }
@@ -2557,7 +2571,6 @@ fn record_to_wav_dual_source(
         plan.call_override.clone(),
     )?;
     let mut slots = DualSourceSlots {
-        by_time: !on_clock,
         counts_sleep: cfg!(target_os = "windows"),
         ..Default::default()
     };
@@ -2583,7 +2596,9 @@ fn record_to_wav_dual_source(
         slots.clock_origin = Some(system_origin);
         system_backend.start_at(system_tx, system_origin)?
     } else {
-        system_backend.start(system_tx)?
+        let stream = system_backend.start(system_tx)?;
+        slots.by_time = Some(Instant::now());
+        stream
     };
     let mut call_side = Some(CallSide::new(system_stream, system_rx, &plan, output));
     let system_device_name = call_side.as_ref().expect("call side").name.clone();
@@ -5703,7 +5718,7 @@ mod tests {
         let origin = Instant::now();
         let at = |slot: u64| origin + std::time::Duration::from_millis(slot * 100);
         stem_levels(|slots, writers, stats| {
-            slots.by_time = true;
+            slots.by_time = Some(origin);
             let mut sent = [0; 2];
             for slot in 0..length {
                 for (side, on) in on.iter().enumerate() {
@@ -5763,7 +5778,7 @@ mod tests {
         let start = Instant::now();
         let after = |millis| start + std::time::Duration::from_millis(millis);
         let mut slots = DualSourceSlots {
-            by_time: true,
+            by_time: Some(start),
             ..Default::default()
         };
         for index in 0..600 {
@@ -5786,7 +5801,7 @@ mod tests {
         let at = |millis: u64| origin + std::time::Duration::from_millis(millis);
         for (late, index_lost) in [(0, 0), (150, 0), (150, 1), (290, 2)] {
             let mut slots = DualSourceSlots {
-                by_time: true,
+                by_time: Some(origin),
                 ..Default::default()
             };
             for slot in 0..60 {
@@ -5828,6 +5843,99 @@ mod tests {
         assert_eq!(queue.samples.len(), 320 + 16_000 + 8_000 + 16_000 + 160);
     }
 
+    /// The tap of macOS waits for the first sound of the call. The microphone is written
+    /// in the meantime, and the call joins at the right time.
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn a_mac_call_that_starts_with_silence_is_in_step() {
+        let origin = Instant::now();
+        let at = |slot: u64| origin + std::time::Duration::from_millis(slot * 100);
+        for quiet in [5, 9, 10, 16, 50, 380] {
+            let length = quiet + 100;
+            let call = [quiet..quiet + 20, quiet + 50..length];
+            let [voice, system] = stem_levels(|slots, writers, stats| {
+                slots.by_time = Some(origin);
+                let mut sent = 0;
+                for slot in 0..length {
+                    slots.queue_voice(test_chunk(slot, 0.1, at(slot)), false);
+                    if call.iter().any(|call| call.contains(&slot)) {
+                        slots.queue_system(test_chunk(sent, 0.2, at(slot)));
+                        sent += 1;
+                    }
+                    let complete = slots.complete_slot(at(slot), false);
+                    slots
+                        .flush_through(complete, writers, &None, stats)
+                        .unwrap();
+                    let waits = slot - slots.next_slot.unwrap();
+                    assert!(waits <= 15, "{waits} slots wait at {slot}");
+                }
+            });
+            assert_eq!(voice, vec![10; length as usize]);
+            assert_eq!(
+                system,
+                levels(length, 20, &call),
+                "{quiet} slots of silence"
+            );
+        }
+    }
+
+    /// With sound from the start, all three files are the same as with chunks that are only
+    /// counted, whatever the delay of the first audio and the jitter are.
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn a_mac_call_that_starts_with_sound_is_the_same_byte_for_byte() {
+        let origin = Instant::now();
+        let at = |millis: u64| origin + std::time::Duration::from_millis(millis);
+        let record = |by_time: Option<Instant>, opened: u64, delay: u64| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("call.wav");
+            let mut writers = DualCaptureWriters::new(&path).unwrap();
+            let mut stats = DualSlotStats::default();
+            let mut slots = DualSourceSlots {
+                by_time,
+                ..Default::default()
+            };
+            let mut arrivals: Vec<(u64, bool, u64)> = (0..300)
+                .flat_map(|index| {
+                    let jitter = |factor| index * factor % 90;
+                    let voice = 100 + index * 100 + jitter(37);
+                    let call = opened + delay + 100 + index * 100 + jitter(53);
+                    [(voice, true, index), (call, false, index)]
+                })
+                .collect();
+            arrivals.sort_unstable();
+            for (time, is_voice, index) in arrivals {
+                let mut chunk = test_chunk(index, 0.0, at(time));
+                let noise = |i: usize| ((i as u64 * 7_919 + index * 104_729) % 2_001) as f32;
+                let sample = |i| (noise(i) - 1_000.0) / 4_000.0;
+                chunk.samples = (0..DUAL_SOURCE_SLOT_SAMPLES).map(sample).collect();
+                if is_voice {
+                    slots.queue_voice(chunk, false);
+                } else {
+                    slots.queue_system(chunk);
+                }
+                let complete = slots.complete_slot(at(time), false);
+                let written = slots.flush_through(complete, &mut writers, &None, &mut stats);
+                written.unwrap();
+            }
+            let end = slots.complete_slot(at(31_000), true);
+            let written = slots.flush_through(end, &mut writers, &None, &mut stats);
+            written.unwrap();
+            writers.finalize().unwrap();
+            let stems = stem_paths_for(&path).unwrap();
+            [path, stems.voice, stems.system].map(|path| std::fs::read(path).unwrap())
+        };
+        // How long it took to open the tap, and then until its first packet.
+        for opened in [0, 90, 400, 2_000] {
+            for delay in [0, 40, 150, 300] {
+                let counted = record(None, opened, delay);
+                assert!(counted[0].len() > 300 * 2 * DUAL_SOURCE_SLOT_SAMPLES);
+                let placed = record(Some(at(opened)), opened, delay);
+                assert!(counted == placed, "opened {opened} ms, delay {delay} ms");
+            }
+        }
+    }
+
     /// The clock of Windows counts the sleep and that of macOS does not. The last chunks
     /// from before the sleep can arrive after it.
     #[cfg(feature = "streaming")]
@@ -5840,7 +5948,7 @@ mod tests {
                 origin + std::time::Duration::from_millis(slot * 100 + slept)
             };
             let stems = stem_levels(|slots, writers, stats| {
-                slots.by_time = true;
+                slots.by_time = Some(origin);
                 slots.counts_sleep = counts_sleep;
                 for slot in 0..100 {
                     // The headset is away from slot 60 on, and back at slot 70.
@@ -5869,7 +5977,7 @@ mod tests {
                 }
             });
             assert_eq!(stems[0], levels(100, 10, &[0..60, 70..100]));
-            assert_eq!(stems[1], levels(100, 20, &[0..100]));
+            assert_eq!(stems[1], [20; 100]);
         }
     }
 
@@ -5881,11 +5989,11 @@ mod tests {
         let origin = Instant::now();
         let at = |slot: u64| origin + std::time::Duration::from_millis(slot * 100);
         let [voice, call] = stem_levels(|slots, writers, stats| {
-            slots.by_time = true;
+            slots.by_time = Some(origin);
             let mut sent = 0;
             for slot in 0..150 {
                 slots.queue_voice(test_chunk(slot, 0.1, at(slot)), false);
-                if slot < 20 || slot >= 100 {
+                if !(20..100).contains(&slot) {
                     slots.queue_system(test_chunk(sent, 0.2, at(slot)));
                     sent += 1;
                 }

@@ -47,6 +47,8 @@ struct Hardware {
     default: Option<&'static str>,
     /// How long the system needs to name the default device.
     slow_default: Duration,
+    /// The call side sends its first packet after this time.
+    quiet_call: Duration,
     /// The attempts to open a device that never return.
     hanging: usize,
     /// Set to true when the device goes away.
@@ -204,6 +206,7 @@ impl DeviceTrait for FakeDevice {
     {
         let gone = Arc::new(AtomicBool::new(false));
         let (mut dies, mut stalls) = (false, false);
+        let mut quiet = Duration::ZERO;
         {
             let mut hardware = self.host.hardware.lock().unwrap();
             match hardware.devices.get(self.name) {
@@ -220,11 +223,15 @@ impl DeviceTrait for FakeDevice {
                 _ => return Err(cpal::Error::new(ErrorKind::DeviceNotAvailable)),
             }
             hardware.streams.push((self.name, Arc::clone(&gone)));
+            if self.name == CALL {
+                quiet = hardware.quiet_call;
+            }
         }
         let closed = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&closed);
         let (epoch, name) = (self.host.epoch, self.name);
         std::thread::spawn(move || {
+            std::thread::sleep(quiet);
             let mut packet = epoch.elapsed().as_millis() as u64 / 10;
             let fails_at = if dies { packet + 20 } else { u64::MAX };
             let stalls_at = if stalls { packet + 3 } else { u64::MAX };
@@ -478,6 +485,14 @@ fn a_recording_in_its_own_process() {
                 call: Some(CALL.into()),
             });
         }
+        "quiet-call" => {
+            host.plug_in(CALL, State::Works);
+            host.hardware.lock().unwrap().quiet_call = Duration::from_secs(4);
+            config.recording.sources = Some(crate::config::SourcesConfig {
+                voice: Some("default".into()),
+                call: Some(CALL.into()),
+            });
+        }
         "pinned" => config.recording.device = Some(HEADSET.into()),
         _ => assert_eq!(kind, "in-person"),
     }
@@ -664,6 +679,19 @@ fn a_call_goes_on_when_both_sides_go_away_at_once() {
     assert_true_lines(folder.path(), "microphone", &voice);
     assert_true_lines(folder.path(), "call", &call);
     assert_eq!(lost_parts(folder.path()).len(), 4);
+}
+
+/// The other person says nothing for four seconds, and the tap of macOS waits for that.
+#[cfg(feature = "streaming")]
+#[test]
+fn a_call_that_starts_with_silence_has_both_sides_in_step() {
+    let folder = record("quiet-call 7000");
+    let [voice, call] = stems(folder.path());
+    assert_in_place(&voice, 0);
+    assert_no_gap(&voice);
+    assert_eq!(steps(folder.path()), [""; 0]);
+    let heard = call.iter().filter(|heard| heard.is_some()).count();
+    assert!((260..=310).contains(&heard), "{heard}");
 }
 
 /// A headset can lose audio while it switches its microphone on. What follows must not
