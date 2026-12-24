@@ -4341,6 +4341,14 @@ pub mod device_check;
 mod device_tests;
 
 #[cfg(test)]
+#[path = "recovery_review_tests.rs"]
+mod recovery_review_tests;
+
+#[cfg(test)]
+#[path = "recovery_review_fault_tests.rs"]
+mod recovery_review_fault_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
