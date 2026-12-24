@@ -4281,6 +4281,10 @@ pub fn detect_loopback_device() -> Option<String> {
 }
 
 #[cfg(test)]
+#[path = "capture_device_tests.rs"]
+mod device_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

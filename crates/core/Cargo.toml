@@ -145,6 +145,8 @@ pocketstation = { version = "=1.1.17", default-features = false, features = ["na
 # sherpa-rs moved to crates/sherpa-plugin (#685).
 
 [dev-dependencies]
+# Fake audio devices for the tests of whole recordings.
+cpal = { workspace = true, features = ["custom"] }
 tracing-subscriber = { workspace = true }
 hound = { workspace = true }
 dirs = { workspace = true }
