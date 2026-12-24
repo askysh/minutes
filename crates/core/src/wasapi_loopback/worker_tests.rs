@@ -283,3 +283,27 @@ fn a_restart_during_a_recording_never_waits_and_never_ends_it() {
         assert!(!capture.is_lost());
     }
 }
+
+/// Finding, from the review: 16 calls that never return end every later attempt, also
+/// when the device works again. This test needs about 80 seconds.
+#[test]
+#[ignore = "shows a finding: after 16 hanging calls the call side never comes back"]
+fn a_device_that_works_after_many_hanging_calls_is_recorded_again() {
+    let mut answers = vec![Answer::Device("Speakers")];
+    answers.extend(vec![Answer::Hang; 17]);
+    answers.push(Answer::Device("Headphones"));
+    let fixture = start(answers, MissingDevice::Refuse);
+    let capture = fixture.capture.unwrap();
+    let chunks = fixture.chunks;
+    std::thread::spawn(move || chunks.iter().for_each(drop));
+    let (stream, events) = fixture.opened.recv_timeout(PATIENCE).unwrap();
+    let reason = "changed".into();
+    events
+        .send(LoopbackEvent::StreamFailed { stream, reason })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(100);
+    while capture.device().as_deref() != Some("Headphones") {
+        assert!(Instant::now() < deadline, "never recorded again");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

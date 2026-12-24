@@ -6005,3 +6005,7 @@ mod stem_content_tests {
         assert!(!at.looks_zero_stuffed());
     }
 }
+
+#[cfg(all(test, feature = "streaming"))]
+#[path = "capture_headset_review_tests.rs"]
+mod headset_review_tests;

@@ -14,12 +14,18 @@ enum Device {
     Hangs,
     /// Opens, and then sends nothing.
     Silent,
+    /// Opens with some audio, and then reports an error at once.
+    Dies,
 }
 
 #[derive(Default)]
 struct Windows {
     devices: BTreeMap<&'static str, Device>,
     default: &'static str,
+    /// The calls that never returned.
+    hanging: usize,
+    /// How long Windows needs to name the default device.
+    slow_default: Duration,
     /// Set to false when the device goes away.
     streams: Vec<(&'static str, Arc<AtomicBool>)>,
 }
@@ -84,6 +90,7 @@ impl MicrophoneSource for FakeSource {
 
     fn preferred(&self) -> Option<cpal::DeviceId> {
         let windows = self.windows();
+        std::thread::sleep(windows.slow_default);
         (!windows.default.is_empty()).then(|| id(windows.default))
     }
 
@@ -104,13 +111,14 @@ impl MicrophoneSource for FakeSource {
                 "Cannot change thread mode after it is set. (os error -2147417850)",
             ))),
             Some(Device::Hangs) => {
+                windows.hanging += 1;
                 drop(windows);
                 loop {
                     std::thread::park();
                 }
             }
             Some(device) => {
-                let alive = Arc::new(AtomicBool::new(true));
+                let alive = Arc::new(AtomicBool::new(device != Device::Dies));
                 windows.streams.push((name, Arc::clone(&alive)));
                 Ok(FakeMicrophone {
                     name,
@@ -292,4 +300,156 @@ fn sleep_is_not_the_end_of_a_microphone() {
     microphone.silent = false;
     recording.run(5_000);
     assert_eq!(recording.windows.windows().streams.len(), 1);
+}
+
+// The tests below are from the review of the recovery.
+
+fn headset_and_desk(headset: Device) -> Recording {
+    let mut recording = Recording::with("Headset");
+    let mut windows = recording.windows.windows();
+    windows.devices.insert("Desk", Device::Works);
+    drop(windows);
+    recording.windows.unplug("Headset");
+    recording.windows.plug_in("Headset", headset);
+    recording.step();
+    recording
+}
+
+/// Finding: each open that works counts as a full success, also when the microphone
+/// dies at once. So the next attempt is due at once, and no other one stands in.
+#[test]
+#[ignore = "shows a finding: endless reopening of a microphone that opens and dies"]
+fn a_headset_that_opens_and_dies_at_once_does_not_keep_the_desk_microphone_away() {
+    let mut recording = headset_and_desk(Device::Dies);
+    let mut on_desk = 0;
+    for _ in 0..1_200 {
+        recording.step();
+        on_desk += u32::from(recording.name() == Some("Desk"));
+    }
+    let opened = recording.windows.windows().streams.len();
+    assert!(
+        on_desk > 900 && opened < 60,
+        "{opened} streams in 60 s, {on_desk} of 1200 steps on the desk microphone"
+    );
+}
+
+#[test]
+#[ignore = "shows a finding: a microphone that opens and falls silent is opened forever"]
+fn a_headset_that_opens_and_falls_silent_does_not_keep_the_desk_microphone_away() {
+    let mut recording = headset_and_desk(Device::Silent);
+    let mut on_desk = 0;
+    for _ in 0..1_200 {
+        recording.step();
+        on_desk += u32::from(recording.name() == Some("Desk"));
+    }
+    let opened = recording.windows.windows().streams.len();
+    assert!(
+        on_desk > 900,
+        "{opened} streams in 60 s, {on_desk} of 1200 steps on the desk microphone"
+    );
+}
+
+#[test]
+#[ignore = "shows a finding: a headset that hangs holds the desk microphone back"]
+fn another_microphone_stands_in_soon_for_one_that_hangs() {
+    let mut recording = headset_and_desk(Device::Hangs);
+    let waited = recording.time_until("Desk");
+    assert!(waited <= 3_000, "{waited} ms");
+}
+
+#[test]
+#[ignore = "shows a finding: no limit on threads that hang"]
+fn a_dead_driver_does_not_collect_threads() {
+    let mut recording = Recording::with("Headset");
+    recording.windows.unplug("Headset");
+    recording.windows.plug_in("Headset", Device::Hangs);
+    for _ in 0..2_400 {
+        let now = recording.now;
+        recording.recovery.poll(&mut recording.microphone, now, now);
+        recording.now += Duration::from_millis(250);
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let hanging = recording.windows.windows().hanging;
+    assert!(hanging <= 16, "{hanging} threads hang after 10 minutes");
+}
+
+/// Finding: the question for the default device runs on the thread of the recording.
+#[test]
+#[ignore = "shows a finding: the recording waits while Windows names the default device"]
+fn the_recording_does_not_wait_for_the_name_of_the_default_device() {
+    let mut recording = Recording::with("Headset");
+    recording.windows.windows().slow_default = Duration::from_millis(400);
+    let started = Instant::now();
+    recording.now += ROUTE_CHECK;
+    let now = recording.now;
+    recording.recovery.poll(&mut recording.microphone, now, now);
+    assert!(started.elapsed() < Duration::from_millis(100));
+}
+
+#[test]
+fn a_late_answer_of_an_old_attempt_is_closed_and_replaces_nothing() {
+    struct Closed(u32, Arc<Mutex<Vec<u32>>>);
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            self.1.lock().unwrap().push(self.0);
+        }
+    }
+    let closed = Arc::new(Mutex::new(Vec::new()));
+    let answer = Arc::new(AtomicBool::new(false));
+    let mut opening = BackgroundOpen::new();
+    let open = |failures: u32| {
+        let (closed, answer) = (Arc::clone(&closed), Arc::clone(&answer));
+        move || {
+            while failures == 0 && !answer.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(Closed(failures, closed))
+        }
+    };
+    let mut now = Instant::now();
+    assert!(opening.poll(now, Some(RETRY), open).is_none());
+    now += HANGS;
+    assert!(matches!(opening.poll(now, Some(RETRY), open), Some(Err(_))));
+    now += RETRY;
+    let second = loop {
+        if let Some(result) = opening.poll(now, Some(RETRY), open) {
+            break result.unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(second.0, 1);
+    answer.store(true, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while closed.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the old stream stays open");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(*closed.lock().unwrap(), [0]);
+    assert!(opening.poll(now, None, open).is_none());
+}
+
+#[test]
+fn a_loss_while_a_move_is_under_way_is_recovered() {
+    let mut recording = Recording::with("Desk");
+    recording.windows.plug_in("Headset", Device::Works);
+    // The move is noticed, and the old microphone dies before it ends.
+    recording.now += ROUTE_CHECK;
+    let now = recording.now;
+    recording.recovery.poll(&mut recording.microphone, now, now);
+    recording.windows.windows().streams[0]
+        .1
+        .store(false, Ordering::Relaxed);
+    assert!(recording.time_until("Headset") <= 1_000);
+}
+
+/// `sleep_is_not_the_end_of_a_microphone` also passes without the check for sleep: the
+/// fake microphone counts one more packet in the first poll after it falls silent.
+#[test]
+fn a_microphone_with_no_packet_since_before_the_sleep_is_kept() {
+    let mut recording = Recording::with("Headset");
+    recording.microphone.as_mut().unwrap().silent = true;
+    recording.run(100);
+    recording.now += Duration::from_secs(3_600);
+    recording.step();
+    assert_eq!(recording.name(), Some("Headset"));
 }
