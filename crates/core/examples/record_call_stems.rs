@@ -3,12 +3,13 @@
 //!
 //! ```text
 //! cargo run -p minutes-core --no-default-features --features streaming \
-//!     --example record_call_stems -- <seconds> <folder> [call source]
+//!     --example record_call_stems -- <seconds> <folder> [call source] [system-only]
 //! ```
 //!
 //! Play something on this computer while it runs. The call source defaults to
 //! "auto". On Windows that records the default output with no virtual cable. The
-//! folder then has `call.wav`, `call.voice.wav` and `call.system.wav`.
+//! folder then has `call.wav`, `call.voice.wav` and `call.system.wav`. On a
+//! computer with no microphone, add `system-only` as the fourth argument.
 //!
 //! Minutes keeps its state in `<folder>/minutes`, not in your own data folder.
 
@@ -21,7 +22,9 @@ use std::time::Duration;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let (Some(seconds), Some(folder)) = (args.next(), args.next()) else {
-        return Err("usage: record_call_stems <seconds> <folder> [call source]".into());
+        return Err(
+            "usage: record_call_stems <seconds> <folder> [call source] [system-only]".into(),
+        );
     };
     let seconds: u64 = seconds.parse()?;
     let folder = PathBuf::from(folder);
@@ -37,6 +40,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         call: Some(args.next().unwrap_or_else(|| "auto".into())),
     });
 
+    if args.next().as_deref() == Some("system-only") {
+        let path = folder.join("call.system.wav");
+        record_system_only(&config, Duration::from_secs(seconds), &path)?;
+        return print_levels("system", &path);
+    }
+
     let stop = Arc::new(AtomicBool::new(false));
     let timer = Arc::clone(&stop);
     std::thread::spawn(move || {
@@ -50,6 +59,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_levels("voice", &stems.voice)?;
     print_levels("system", &stems.system)?;
     Ok(())
+}
+
+/// Writes the chunks of the call backend in the order of their index, as the
+/// recorder does. A missing chunk becomes silence.
+fn record_system_only(
+    config: &Config,
+    length: Duration,
+    path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let source = config.recording.sources.as_ref();
+    let source = source.and_then(|sources| sources.call.clone());
+    let mut backend = minutes_core::system_audio_backend::system_audio_backend_for_config(
+        config,
+        source.unwrap_or_default(),
+    )?;
+    let (sink, chunks) = crossbeam_channel::bounded(64);
+    let deadline = std::time::Instant::now() + length;
+    let stream = backend.start(sink)?;
+    println!("route: {:?}", stream.route());
+
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)?;
+    let mut expected = 0;
+    while let Ok(chunk) = chunks.recv_deadline(deadline) {
+        for _ in expected..chunk.index {
+            println!("a chunk is missing before {}", chunk.index);
+            (0..minutes_core::streaming::CHUNK_SAMPLES)
+                .try_for_each(|_| writer.write_sample(0_i16))?;
+        }
+        expected = chunk.index + 1;
+        for sample in chunk.samples {
+            writer.write_sample((sample * 32_767.0) as i16)?;
+        }
+    }
+    println!("lost: {}, route: {:?}", stream.has_error(), stream.route());
+    Ok(writer.finalize()?)
 }
 
 /// One number per second: the level in dBFS, or `-` for digital silence.
