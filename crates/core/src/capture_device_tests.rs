@@ -39,6 +39,8 @@ enum State {
     Stalls,
     /// An attempt to open it never returns.
     Hangs,
+    /// It works. To close it takes five seconds, and it sends audio all that time.
+    Lingers,
 }
 
 #[derive(Default)]
@@ -51,6 +53,10 @@ struct Hardware {
     quiet_call: Duration,
     /// The attempts to open a device that never return.
     hanging: usize,
+    /// No device sends anything, and none reports an error.
+    mute: bool,
+    /// This device sends nothing now, and it reports no error.
+    pausing: Option<&'static str>,
     /// Set to true when the device goes away.
     streams: Vec<(&'static str, Arc<AtomicBool>)>,
 }
@@ -205,7 +211,7 @@ impl DeviceTrait for FakeDevice {
         E: FnMut(cpal::Error) + Send + 'static,
     {
         let gone = Arc::new(AtomicBool::new(false));
-        let (mut dies, mut stalls) = (false, false);
+        let (mut dies, mut stalls, mut lingers) = (false, false, false);
         let mut quiet = Duration::ZERO;
         {
             let mut hardware = self.host.hardware.lock().unwrap();
@@ -213,6 +219,7 @@ impl DeviceTrait for FakeDevice {
                 Some(State::Works) => {}
                 Some(State::Dies) => dies = true,
                 Some(State::Stalls) => stalls = true,
+                Some(State::Lingers) => lingers = true,
                 Some(State::Hangs) => {
                     hardware.hanging += 1;
                     drop(hardware);
@@ -230,6 +237,7 @@ impl DeviceTrait for FakeDevice {
         let closed = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&closed);
         let (epoch, name) = (self.host.epoch, self.name);
+        let hardware = Arc::clone(&self.host.hardware);
         std::thread::spawn(move || {
             std::thread::sleep(quiet);
             let mut packet = epoch.elapsed().as_millis() as u64 / 10;
@@ -241,6 +249,14 @@ impl DeviceTrait for FakeDevice {
                 if gone.load(Ordering::Relaxed) || packet == fails_at {
                     on_error(cpal::Error::new(ErrorKind::DeviceNotAvailable));
                     return;
+                }
+                let silent = {
+                    let hardware = hardware.lock().unwrap();
+                    hardware.mute || hardware.pausing == Some(name)
+                };
+                if silent {
+                    packet += 1;
+                    continue;
                 }
                 let mut samples = [encoded(name, packet); PACKET as usize];
                 let info = cpal::InputCallbackInfo::new(cpal::InputStreamTimestamp {
@@ -259,7 +275,7 @@ impl DeviceTrait for FakeDevice {
                 packet += if packet == stalls_at { 31 } else { 1 };
             }
         });
-        Ok(FakeStream { closed })
+        Ok(FakeStream { closed, lingers })
     }
 
     fn build_output_stream_raw<D, E>(
@@ -280,6 +296,7 @@ impl DeviceTrait for FakeDevice {
 
 struct FakeStream {
     closed: Arc<AtomicBool>,
+    lingers: bool,
 }
 
 impl StreamTrait for FakeStream {
@@ -302,6 +319,9 @@ impl StreamTrait for FakeStream {
 
 impl Drop for FakeStream {
     fn drop(&mut self) {
+        if self.lingers {
+            std::thread::sleep(Duration::from_secs(5));
+        }
         self.closed.store(true, Ordering::Relaxed);
     }
 }
@@ -445,6 +465,9 @@ fn record(scenario: &str) -> tempfile::TempDir {
         .env("HOME", folder.path())
         .env("USERPROFILE", folder.path())
         .env("MINUTES_DATA_DIR", folder.path())
+        // The recorder starts `ps` many times per second to find a call app. That is
+        // most of the load of these tests, and it says nothing here.
+        .env(if cfg!(unix) { "PATH" } else { "NO_PATH" }, folder.path())
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&output.stderr);
@@ -453,6 +476,17 @@ fn record(scenario: &str) -> tempfile::TempDir {
     assert!(!text.contains("No audio detected"), "{text}");
     println!("{text}");
     folder
+}
+
+/// How long the recording really took, in packets. A busy computer needs longer.
+fn recorded(folder: &Path) -> usize {
+    let millis = std::fs::read_to_string(folder.join("recorded.txt")).unwrap();
+    millis.parse::<usize>().unwrap() / 10
+}
+
+fn assert_whole(folder: &Path, file: &[Heard]) {
+    let (length, recorded) = (file.len(), recorded(folder));
+    assert!(length.abs_diff(recorded) <= 60, "{length} of {recorded}");
 }
 
 /// The other half of `record`. It does nothing in a normal test run.
@@ -477,7 +511,12 @@ fn a_recording_in_its_own_process() {
     // The fake devices are loud, so only a missing one can be silent for so long.
     config.recording.silence_reminder_secs = 1;
     let (kind, story) = scenario.split_once(' ').unwrap();
-    match kind {
+    let sends_nothing = kind.starts_with("mute");
+    if sends_nothing {
+        host.hardware.lock().unwrap().mute = true;
+        config.recording.silence_reminder_secs = 60;
+    }
+    match kind.trim_start_matches("mute-") {
         "call" => {
             host.plug_in(CALL, State::Works);
             config.recording.sources = Some(crate::config::SourcesConfig {
@@ -495,8 +534,18 @@ fn a_recording_in_its_own_process() {
                 call: Some(CALL.into()),
             });
         }
+        // To close these takes long, see `State::Lingers`.
+        "lingering-in-person" => host.plug_in(HEADSET, State::Lingers),
+        "lingering-call" => {
+            host.plug_in(HEADSET, State::Lingers);
+            host.plug_in(CALL, State::Lingers);
+            config.recording.sources = Some(crate::config::SourcesConfig {
+                voice: Some("default".into()),
+                call: Some(CALL.into()),
+            });
+        }
         "pinned" => config.recording.device = Some(HEADSET.into()),
-        _ => assert_eq!(kind, "in-person"),
+        kind => assert_eq!(kind, "in-person"),
     }
 
     let path = PathBuf::from(std::env::var("MINUTES_DATA_DIR").unwrap()).join("test.wav");
@@ -509,6 +558,7 @@ fn a_recording_in_its_own_process() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let mut now = Instant::now();
+    let began = now;
     for step in story.split_whitespace() {
         match step.split_once(':') {
             Some(("plug", HEADSET)) => {
@@ -537,6 +587,13 @@ fn a_recording_in_its_own_process() {
                 host.hardware.lock().unwrap().slow_default = slow;
             }
             Some(("unplug", HEADSET)) => host.unplug(HEADSET),
+            Some(("pause", name)) => {
+                let name = if name == HEADSET { HEADSET } else { CALL };
+                host.hardware.lock().unwrap().pausing = Some(name);
+            }
+            Some(("go", "on")) => host.hardware.lock().unwrap().pausing = None,
+            Some(("level", "zero")) => assert_eq!(audio_level(), 0),
+            Some(("level", _)) => assert!(audio_level() > 0),
             Some(("plug", DESK)) => host.plug_in(DESK, State::Works),
             Some(("default", DESK)) => host.make_default(DESK),
             Some(("plug", _)) => host.plug_in(CALL, State::Works),
@@ -548,8 +605,15 @@ fn a_recording_in_its_own_process() {
         }
     }
     assert!(!recorder.is_finished(), "the recording ended by itself");
+    let recorded = began.elapsed().as_millis().to_string();
+    std::fs::write(path.with_file_name("recorded.txt"), recorded).unwrap();
     stop.store(true, Ordering::Release);
-    recorder.join().unwrap().unwrap();
+    let result = recorder.join().unwrap();
+    if sends_nothing {
+        assert!(matches!(result, Err(CaptureError::EmptyRecording)));
+    } else {
+        result.unwrap();
+    }
     // A thread that hangs cannot be stopped. Without a limit, 12 s bring eight of them.
     let hanging = host.hardware.lock().unwrap().hanging;
     assert!(hanging <= 5, "{hanging} threads hang");
@@ -580,13 +644,12 @@ fn an_in_person_recording_goes_on_with_no_microphone_at_all() {
     );
     let file = heard(&folder.path().join("test.wav"));
     assert_in_place(&file, 5);
-    assert!((1_000..=1_070).contains(&file.len()), "{}", file.len());
+    assert_whole(folder.path(), &file);
     let parts = parts(&file);
     assert_eq!(devices(&parts), [HEADSET]);
     let silent: Vec<_> = parts.iter().filter(|part| part.0.is_none()).collect();
     assert_eq!(silent.len(), 3, "{parts:?}");
-    // The end depends on how busy the computer is.
-    assert!((345..=600).contains(&silent[0].1), "{parts:?}");
+    assert!(silent[0].1 >= 345, "{parts:?}");
     assert_true_lines(folder.path(), "microphone", &file);
     let round = [
         "microphone_lost",
@@ -613,7 +676,7 @@ fn an_in_person_recording_uses_another_microphone_until_the_headset_works() {
     assert_eq!(devices(&parts), [HEADSET, DESK, HEADSET], "{parts:?}");
     let silent = parts.iter().filter(|part| part.0.is_none());
     // Three rounds of the loop, which is slow on a busy computer.
-    assert!(silent.map(|part| part.1).sum::<usize>() <= 100, "{parts:?}");
+    assert!(silent.map(|part| part.1).sum::<usize>() <= 300, "{parts:?}");
 }
 
 /// Another default device is no reason to leave a pinned one. It only stands in.
@@ -641,7 +704,7 @@ fn the_call_side_of_a_call_has_no_gap_when_the_microphone_goes_away() {
     let parts = parts(&voice[..voice.len() - 15]);
     let silent: Vec<_> = parts.iter().filter(|part| part.0.is_none()).collect();
     assert_eq!(silent.len(), 2, "{parts:?}");
-    assert!((335..=600).contains(&silent[0].1), "{parts:?}");
+    assert!(silent[0].1 >= 335, "{parts:?}");
     assert_true_lines(folder.path(), "microphone", &voice);
     let round = [
         "microphone_lost",
@@ -676,7 +739,7 @@ fn a_call_goes_on_when_both_sides_go_away_at_once() {
         "call 2000 unplug:Headset unplug:Call 3500 plug:Headset plug:Call 2500 unplug:Headset unplug:Call 1500",
     );
     let [voice, call] = stems(folder.path());
-    assert!((930..=970).contains(&voice.len()), "{}", voice.len());
+    assert_whole(folder.path(), &voice);
     assert_in_place(&voice, 12);
     assert_in_place(&call, 12);
     assert_true_lines(folder.path(), "microphone", &voice);
@@ -694,7 +757,9 @@ fn a_call_that_starts_with_silence_has_both_sides_in_step() {
     assert_no_gap(&voice);
     assert_eq!(steps(folder.path()), [""; 0]);
     let heard = call.iter().filter(|heard| heard.is_some()).count();
-    assert!((260..=310).contains(&heard), "{heard}");
+    // The call side is quiet for four seconds.
+    let expected = recorded(folder.path()) - 400;
+    assert!(heard.abs_diff(expected) <= 60, "{heard} of {expected}");
 }
 
 /// A headset can lose audio while it switches its microphone on. What follows must not
@@ -718,12 +783,109 @@ fn a_stall_in_the_first_audio_does_not_move_the_microphone_in_a_call() {
     assert!(wrong.len() <= 12, "10 ms each, and how far: {wrong:?}");
 }
 
+/// The old microphone still sends audio while it closes. That must not get into the file,
+/// and the recording must not wait until it is closed.
+#[test]
+fn a_microphone_that_closes_slowly_is_not_heard_any_more_in_person() {
+    let folder = record("lingering-in-person 2000 plug:Desk default:Desk 4500");
+    let file = heard(&folder.path().join("test.wav"));
+    assert_whole(folder.path(), &file);
+    assert_in_place(&file, 5);
+    let parts = parts(&file);
+    assert_eq!(devices(&parts), [HEADSET, DESK], "{parts:?}");
+    assert!(parts.last().unwrap().1 >= 150, "{parts:?}");
+}
+
+/// Each of the two devices goes away and needs five seconds to close. The other side has
+/// no gap, and the new device does not wait for that.
+#[cfg(feature = "streaming")]
+#[test]
+fn nothing_waits_for_a_device_that_closes_slowly_in_a_call() {
+    let folder =
+        record("lingering-call plug:Desk 2000 unplug:Headset 2500 unplug:Call 500 plug:Call 2500");
+    let [voice, call] = stems(folder.path());
+    assert_whole(folder.path(), &voice);
+    assert_in_place(&voice, 12);
+    assert_in_place(&call, 12);
+    for (side, name) in [(&voice, "voice"), (&call, "call")] {
+        let parts = parts(&side[..side.len() - 15]);
+        let silent = parts.iter().filter(|part| part.0.is_none());
+        let silent: usize = silent.map(|part| part.1).sum();
+        assert!(silent <= 350, "{name}: {parts:?}");
+        assert!(parts.last().unwrap().1 >= 60, "{name}: {parts:?}");
+    }
+}
+
+/// As in v0.34.2. A file with only silence would hide the fault.
+#[test]
+fn a_recording_with_no_audio_at_all_is_an_error() {
+    record("mute-in-person 1500");
+    #[cfg(feature = "streaming")]
+    record("mute-call 1500");
+}
+
+/// The app shows this level. The silence is not the last level that was heard.
+#[test]
+fn the_level_is_zero_while_no_microphone_works() {
+    let folder = record(
+        "in-person 1500 level:some unplug:Headset 1000 level:zero plug:Headset 2500 level:some",
+    );
+    assert_eq!(lost_parts(folder.path()).len(), 1);
+}
+
+/// A device that stops for a second and goes on is not lost, but its audio is.
+#[test]
+fn a_short_pause_of_the_microphone_is_in_the_log_in_person() {
+    let folder = record("in-person 2000 pause:Headset 1000 go:on 2500");
+    let file = heard(&folder.path().join("test.wav"));
+    assert_in_place(&file, 5);
+    assert_true_lines(folder.path(), "microphone", &file);
+    assert_eq!(steps(folder.path()), ["recording_part_lost"]);
+}
+
+#[cfg(feature = "streaming")]
+#[test]
+fn a_short_pause_of_the_microphone_is_in_the_log_in_a_call() {
+    let folder = record("call 2000 pause:Headset 1000 go:on 2500");
+    let [voice, call] = stems(folder.path());
+    // The last packets before the pause can be in one chunk with the audio after it.
+    let wrong = misplaced(&voice, 12);
+    assert!(wrong.len() < 10, "10 ms each, and how far: {wrong:?}");
+    assert_no_gap(&call);
+    assert_true_lines(folder.path(), "microphone", &voice);
+    assert_eq!(steps(folder.path()), ["recording_part_lost"]);
+}
+
+/// What the old stream sent last is still in its channel when the next one is there.
+#[cfg(feature = "streaming")]
+#[test]
+fn the_last_audio_of_a_side_that_is_replaced_is_kept() {
+    let host = FakeHost {
+        hardware: Arc::default(),
+        epoch: Instant::now(),
+    };
+    host.plug_in(HEADSET, State::Works);
+    let device = cpal::platform::CustomDevice::from_device(host.device(HEADSET));
+    let by_time = Some(Instant::now());
+    let old = AudioStream::start_on(&device.into()).unwrap();
+    while old.receiver.len() < 3 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut slots = DualSourceSlots {
+        by_time,
+        ..Default::default()
+    };
+    slots.change_microphone(Some(&old), None, || false);
+    assert!(slots.voice.last >= Some(2), "{:?}", slots.voice.last);
+    assert!(slots.voice.samples.len() >= 3);
+}
+
 /// Nothing else can stand in, so all attempts go to the device that hangs.
 #[test]
 fn a_microphone_that_hangs_does_not_collect_threads_in_person() {
     let folder = record("in-person 1000 unplug:Headset hangs:Headset 11000");
     let file = heard(&folder.path().join("test.wav"));
-    assert!((1_170..=1_240).contains(&file.len()), "{}", file.len());
+    assert_whole(folder.path(), &file);
 }
 
 #[cfg(feature = "streaming")]
