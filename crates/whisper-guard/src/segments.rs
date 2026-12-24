@@ -1114,6 +1114,10 @@ pub fn collapse_noise_markers(lines: &[String]) -> Vec<String> {
 /// This is language-agnostic: a Japanese transcript with a few hallucinated Latin
 /// lines would have the Latin lines removed, and vice versa. Also handles
 /// Cyrillic, Arabic, and other scripts via the `Script::Other` bucket.
+///
+/// Latin and the Indic scripts are never foreign to each other. Calls that switch
+/// between English and Hindi (or another language of India) are common, and there
+/// a minority of lines in the other script is speech, not a hallucination.
 pub fn strip_foreign_script(lines: &[String]) -> Vec<String> {
     if lines.len() < 2 {
         return lines.to_vec();
@@ -1128,17 +1132,19 @@ pub fn strip_foreign_script(lines: &[String]) -> Vec<String> {
     // Count lines per script (ignoring Unknown/empty)
     let mut latin_count = 0usize;
     let mut cjk_count = 0usize;
+    let mut indic_count = 0usize;
     let mut other_count = 0usize;
     for s in &classifications {
         match s {
             Script::Latin => latin_count += 1,
             Script::Cjk => cjk_count += 1,
+            Script::Indic => indic_count += 1,
             Script::Other => other_count += 1,
             Script::Unknown => {}
         }
     }
 
-    let meaningful = latin_count + cjk_count + other_count;
+    let meaningful = latin_count + cjk_count + indic_count + other_count;
     if meaningful < 2 {
         return lines.to_vec();
     }
@@ -1148,6 +1154,8 @@ pub fn strip_foreign_script(lines: &[String]) -> Vec<String> {
         Script::Latin
     } else if cjk_count as f64 / meaningful as f64 >= 0.7 {
         Script::Cjk
+    } else if indic_count as f64 / meaningful as f64 >= 0.7 {
+        Script::Indic
     } else if other_count as f64 / meaningful as f64 >= 0.7 {
         Script::Other
     } else {
@@ -1161,7 +1169,8 @@ pub fn strip_foreign_script(lines: &[String]) -> Vec<String> {
         let dominated_by_foreign = match (&classifications[i], &majority) {
             (Script::Unknown, _) => false, // Keep empty/punctuation-only lines
             (s, m) if s == m => false,     // Same script as majority
-            _ => true,                     // Foreign script
+            (Script::Indic, Script::Latin) | (Script::Latin, Script::Indic) => false, // Bilingual call
+            _ => true, // Foreign script
         };
 
         if dominated_by_foreign {
@@ -1219,6 +1228,9 @@ pub fn strip_known_hallucinations(lines: &[String]) -> Vec<String> {
 enum Script {
     Latin,
     Cjk,
+    /// Devanagari, Bengali, Gurmukhi, Gujarati, Odia, Tamil, Telugu, Kannada,
+    /// Malayalam and Sinhala.
+    Indic,
     Other,
     Unknown,
 }
@@ -1228,6 +1240,7 @@ enum Script {
 fn classify_script(text: &str) -> Script {
     let mut latin = 0u32;
     let mut cjk = 0u32;
+    let mut indic = 0u32;
     let mut other_script = 0u32;
 
     for ch in text.chars() {
@@ -1247,12 +1260,15 @@ fn classify_script(text: &str) -> Script {
         // Hangul
         {
             cjk += 1;
+        } else if ('\u{0900}'..='\u{0DFF}').contains(&ch) {
+            // The Indic blocks are contiguous, Devanagari to Sinhala.
+            indic += 1;
         } else {
             other_script += 1;
         }
     }
 
-    let total = latin + cjk + other_script;
+    let total = latin + cjk + indic + other_script;
     if total == 0 {
         return Script::Unknown;
     }
@@ -1261,6 +1277,8 @@ fn classify_script(text: &str) -> Script {
         Script::Latin
     } else if cjk as f64 / total as f64 >= 0.5 {
         Script::Cjk
+    } else if indic as f64 / total as f64 >= 0.5 {
+        Script::Indic
     } else {
         Script::Other
     }
@@ -1852,6 +1870,84 @@ mod tests {
         assert_eq!(result, lines);
     }
 
+    /// A call in English with some Hindi. The Hindi lines are speech, not
+    /// hallucinations, even when they are few.
+    #[test]
+    fn script_keeps_hindi_lines_in_a_mostly_english_call() {
+        let mut lines: Vec<String> = (0..9)
+            .map(|i| format!("[0:{:02}] We should review item {}", i * 5, i))
+            .collect();
+        lines.insert(4, "[0:18] हाँ, यह ठीक है, कल भेज देंगे".into());
+        assert_eq!(strip_foreign_script(&lines), lines);
+    }
+
+    #[test]
+    fn script_keeps_english_lines_in_a_mostly_hindi_call() {
+        let mut lines: Vec<String> = (0..9)
+            .map(|i| format!("[0:{:02}] यह काम कल तक हो जाएगा", i * 5))
+            .collect();
+        lines.insert(4, "[0:18] Let's share the deployment plan".into());
+        assert_eq!(strip_foreign_script(&lines), lines);
+    }
+
+    /// The same holds for the other languages of India.
+    #[test]
+    fn script_keeps_other_indic_scripts_beside_english() {
+        for indic in [
+            "আমি কাল আসব",
+            "હું કાલે આવીશ",
+            "நான் நாளை வருவேன்",
+            "నేను రేపు వస్తాను",
+            "ನಾನು ನಾಳೆ ಬರುತ್ತೇನೆ",
+            "ഞാൻ നാളെ വരും",
+            "ਮੈਂ ਕੱਲ ਆਵਾਂਗਾ",
+        ] {
+            let lines = vec![
+                "[0:00] Good morning everyone".to_string(),
+                "[0:05] Let's start with the release".to_string(),
+                format!("[0:10] {indic}"),
+                "[0:15] Thanks, that works for me".to_string(),
+                "[0:20] We can close this item".to_string(),
+            ];
+            assert_eq!(strip_foreign_script(&lines), lines, "lost: {indic}");
+        }
+    }
+
+    /// Scripts that whisper invents on silence are still removed, also from a
+    /// call that has Hindi in it.
+    #[test]
+    fn script_still_removes_unrelated_scripts_from_a_bilingual_call() {
+        let lines: Vec<String> = vec![
+            "[0:00] Good morning everyone".into(),
+            "[0:05] हाँ, शुरू करते हैं".into(),
+            "[0:10] スパイシー".into(),
+            "[0:15] Субтитры сделал".into(),
+            "[0:20] Let's start with the release".into(),
+            "[0:25] We can close this item".into(),
+            "[0:30] Thanks, that works for me".into(),
+            "[0:35] See you tomorrow".into(),
+            "[0:40] The build is green".into(),
+            "[0:45] I will send the notes".into(),
+        ];
+        let result = strip_foreign_script(&lines);
+        assert_eq!(result.len(), 8);
+        assert!(result.iter().any(|l| l.contains("शुरू")));
+        assert!(!result
+            .iter()
+            .any(|l| l.contains("スパイシー") || l.contains("Субтитры")));
+    }
+
+    #[test]
+    fn script_removes_unrelated_scripts_from_a_hindi_call() {
+        let mut lines: Vec<String> = (0..9)
+            .map(|i| format!("[0:{:02}] यह काम कल तक हो जाएगा", i * 5))
+            .collect();
+        lines.insert(4, "[0:18] Субтитры сделал".into());
+        let result = strip_foreign_script(&lines);
+        assert_eq!(result.len(), 9);
+        assert!(!result.iter().any(|l| l.contains("Субтитры")));
+    }
+
     #[test]
     fn script_handles_single_line() {
         let lines = vec!["[0:00] スパイシー".into()];
@@ -1905,6 +2001,7 @@ mod tests {
         assert_eq!(classify_script("Hello world"), Script::Latin);
         assert_eq!(classify_script("スパイシー"), Script::Cjk);
         assert_eq!(classify_script("Привет"), Script::Other);
+        assert_eq!(classify_script("नमस्ते"), Script::Indic);
         assert_eq!(classify_script(""), Script::Unknown);
         assert_eq!(classify_script("123 !@#"), Script::Unknown);
     }
