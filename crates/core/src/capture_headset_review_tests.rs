@@ -76,19 +76,17 @@ impl FakeMicrophone {
             ..
         } = self;
         let mut write = |resampled: &[f32]| {
-            let missing = clock.missing_before(resampled, now);
-            let origin = clock.origin().unwrap();
-            let mut emit = |index, samples: Vec<f32>| {
-                queue.push(AudioChunk {
-                    rms: 0.0,
-                    samples,
-                    timestamp: chunk_time(origin, index),
-                    index,
-                    source: SourceRole::Default,
+            clock.push(resampled, now, |samples, origin| {
+                chunks.push(samples, |index, samples: Vec<f32>| {
+                    queue.push(AudioChunk {
+                        rms: 0.0,
+                        samples,
+                        timestamp: chunk_time(origin, index),
+                        index,
+                        source: SourceRole::Default,
+                    });
                 });
-            };
-            chunks.push(&vec![0.0; missing], &mut emit);
-            chunks.push(resampled, &mut emit);
+            });
         };
         resampler.process(samples_now.into_iter(), &mut [0.0; 1024], &mut write);
     }

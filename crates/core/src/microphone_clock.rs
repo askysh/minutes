@@ -6,7 +6,6 @@
 //! minute. The lost audio cannot come back. This type says how much silence must
 //! take its place, and it waits for a pause so that no word is cut.
 
-use crate::microphone_recovery::BREAK;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -18,7 +17,8 @@ const NOTICEABLE: i64 = SAMPLES_PER_SECOND / 25;
 /// Do not wait for a pause when this much is missing.
 const TOO_MUCH: i64 = SAMPLES_PER_SECOND * 3 / 10;
 
-/// Audio that is only late arrives within this time, so it is not missing.
+/// Audio that is only late arrives within this time, so it is not missing. After a pause
+/// that is longer, the audio waits for as long until it is known what is lost.
 const LATE: Duration = Duration::from_millis(250);
 
 /// A break this long inside the first chunk is not jitter. A headset can stall while it
@@ -54,6 +54,10 @@ pub(crate) struct MicrophoneClock {
     level: f32,
     /// The audio stalled at the very beginning.
     stalled_early: bool,
+    /// The audio after a pause. The part that is late arrives all at once.
+    held: Vec<f32>,
+    /// Since when it waits, and how far the count was behind the clock at the least.
+    waiting: Option<(Instant, i64)>,
 }
 
 impl MicrophoneClock {
@@ -65,11 +69,74 @@ impl MicrophoneClock {
             behind: VecDeque::with_capacity(64),
             level: 0.0,
             stalled_early: false,
+            held: Vec::with_capacity(SAMPLES_PER_SECOND as usize),
+            waiting: None,
         }
     }
 
+    /// Writes `samples`, which arrived now, and silence in place of the audio that is lost.
+    /// `write` also gets the time when sample zero was captured.
+    pub(crate) fn push(
+        &mut self,
+        samples: &[f32],
+        now: Instant,
+        mut write: impl FnMut(&[f32], Instant),
+    ) {
+        let pause = self
+            .running
+            .map(|(_, last)| now.saturating_duration_since(last));
+        let paused = pause.is_some_and(|pause| pause > LATE);
+        if paused {
+            self.end_wait(now, &mut write);
+        }
+        if paused && pause < Some(ASLEEP) {
+            self.waiting = Some((now, i64::MAX));
+        }
+        if self.waiting.is_none() {
+            let missing = self.missing_before(samples, now);
+            let origin = self.origin(now);
+            write_silence(missing, |silence| write(silence, origin));
+            return write(samples, origin);
+        }
+        self.held.extend_from_slice(samples);
+        let behind = self.behind_at(now, self.held.len() as i64);
+        let Some((since, least)) = &mut self.waiting else {
+            return;
+        };
+        if behind < least.saturating_sub(NOTICEABLE) {
+            *since = now;
+        }
+        *least = behind.min(*least);
+        let settled = now.saturating_duration_since(*since) >= LATE;
+        if let Some((_, last)) = &mut self.running {
+            *last = now;
+        }
+        if settled {
+            self.end_wait(now, &mut write);
+        }
+    }
+
+    fn end_wait(&mut self, now: Instant, write: &mut impl FnMut(&[f32], Instant)) {
+        let Some((_, behind)) = self.waiting.take() else {
+            return;
+        };
+        let missing = if behind >= NOTICEABLE { behind } else { 0 };
+        self.written += missing + self.held.len() as i64;
+        self.behind.clear();
+        let origin = self.origin(now);
+        write_silence(missing as usize, |silence| write(silence, origin));
+        write(&self.held, origin);
+        self.held.clear();
+    }
+
+    /// How far the count is behind the clock, with `count` samples more.
+    fn behind_at(&self, now: Instant, count: i64) -> i64 {
+        let clock = now.saturating_duration_since(self.origin(now)).as_micros() as i64;
+        clock * SAMPLES_PER_SECOND / 1_000_000 - self.written - count
+    }
+
     /// The number of silent samples to insert before `samples`, which arrived now.
-    pub(crate) fn missing_before(&mut self, samples: &[f32], now: Instant) -> usize {
+    fn missing_before(&mut self, samples: &[f32], now: Instant) -> usize {
         let count = samples.len() as i64;
         let length = Duration::from_micros(count.unsigned_abs() * 1_000_000 / 16_000);
         let start = now.checked_sub(length).unwrap_or(now);
@@ -89,17 +156,12 @@ impl MicrophoneClock {
         }
         self.running = Some((origin, now));
 
-        let clock = now.saturating_duration_since(origin).as_micros() as i64;
-        let behind = clock * SAMPLES_PER_SECOND / 1_000_000 - self.written - count;
+        let behind = self.behind_at(now, count);
         // Nobody waits for a pause in the first second. All that follows would be early.
         self.stalled_early |= pause >= EARLY_BREAK && self.written < FIRST_CHUNK;
         self.stalled_early &= self.written < SAMPLES_PER_SECOND;
         let quiet = self.is_quiet(samples) || self.stalled_early;
-        let missing = if (BREAK..ASLEEP).contains(&pause) {
-            behind
-        } else {
-            self.lasting(behind, now)
-        };
+        let missing = self.lasting(behind, now);
         let insert = missing >= NOTICEABLE && (quiet || missing >= TOO_MUCH);
         let insert = if insert { missing } else { 0 };
         if insert > 0 {
@@ -111,8 +173,8 @@ impl MicrophoneClock {
 
     /// The time of the first sample of the first chunk. The arrival of a chunk says
     /// less, because the audio can stall inside it.
-    pub(crate) fn origin(&self) -> Option<Instant> {
-        self.running.map(|(origin, _)| origin)
+    fn origin(&self, now: Instant) -> Instant {
+        self.running.map_or(now, |(origin, _)| origin)
     }
 
     /// The part of the delay that every callback of the last moments had. A burst
@@ -146,6 +208,15 @@ impl MicrophoneClock {
     }
 }
 
+fn write_silence(mut length: usize, mut write: impl FnMut(&[f32])) {
+    const SILENCE: [f32; 1_600] = [0.0; 1_600];
+    while length > 0 {
+        let part = length.min(SILENCE.len());
+        write(&SILENCE[..part]);
+        length -= part;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,11 +242,16 @@ mod tests {
 
         fn packet(&mut self, arrives_ms: u64, level: f32) {
             let now = self.start + Duration::from_millis(arrives_ms);
-            let missing = self.clock.missing_before(&[level; 160], now);
+            let mut missing = 0;
+            self.clock.push(&[level; 160], now, |samples, _| {
+                if samples[0] == 0.0 {
+                    missing += samples.len();
+                }
+                self.written += samples.len();
+            });
             if missing > 0 {
                 self.inserted.push((arrives_ms, missing / 16));
             }
-            self.written += missing + 160;
         }
 
         fn behind_ms(&self, now_ms: u64) -> i64 {
@@ -244,13 +320,32 @@ mod tests {
         assert_eq!(microphone.inserted, []);
     }
 
+    /// Late packets that lose nothing, at any length of the stall and at any level.
     #[test]
-    fn a_long_break_becomes_silence_at_once() {
+    fn late_audio_is_written_once() {
+        for stall in [100, 240, 260, 280, 300, 380, 420, 600, 1_900] {
+            for level in [0.1, 0.001] {
+                let mut microphone = Microphone::new();
+                for index in 0..2_900_u64 {
+                    let at = 10 + index * 10;
+                    let into = at % 5_000;
+                    let stalled = at >= 5_000 && into < stall;
+                    microphone.packet(at + if stalled { stall - into } else { 0 }, level);
+                }
+                assert_eq!(microphone.inserted, [], "{stall} ms, level {level}");
+                assert_eq!(microphone.written, 2_900 * 160);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_break_becomes_silence_in_its_place() {
         let mut microphone = Microphone::new();
         for index in (0..1_000_u64).filter(|index| !(300..500).contains(index)) {
             microphone.packet(10 + index * 10, 0.1);
         }
-        assert_eq!(microphone.inserted, [(5_010, 2_000)]);
+        // What came after the break waited for a moment.
+        assert_eq!(microphone.inserted, [(5_260, 2_000)]);
         assert_eq!(microphone.behind_ms(10_000), 0);
     }
 

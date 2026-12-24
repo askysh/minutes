@@ -309,32 +309,29 @@ impl AudioStream {
             move |resampled: &[f32]| {
                 packet_count.fetch_add(1, Ordering::Relaxed);
                 let now = Instant::now();
-                let missing = clock
-                    .as_mut()
-                    .map_or(0, |clock| clock.missing_before(resampled, now));
-                let origin = clock.as_ref().and_then(MicrophoneClock::origin);
-                let _ = began.set(origin.unwrap_or(now));
-                let mut emit = |index, samples: Vec<f32>| {
-                    let rms = compute_rms(&samples);
-                    let level = (rms * 2000.0).min(100.0) as u32;
-                    STREAM_AUDIO_LEVEL.store(level, Ordering::Relaxed);
-                    let _ = tx.try_send(AudioChunk {
-                        samples,
-                        rms,
-                        timestamp: origin.map_or_else(Instant::now, |origin| {
-                            crate::microphone_clock::chunk_time(origin, index)
-                        }),
-                        index,
-                        source: SourceRole::Default,
+                let mut write = |samples: &[f32], origin: Option<Instant>| {
+                    let _ = began.set(origin.unwrap_or(now));
+                    accumulator.push(samples, |index, samples: Vec<f32>| {
+                        let rms = compute_rms(&samples);
+                        let level = (rms * 2000.0).min(100.0) as u32;
+                        STREAM_AUDIO_LEVEL.store(level, Ordering::Relaxed);
+                        let _ = tx.try_send(AudioChunk {
+                            samples,
+                            rms,
+                            timestamp: origin.map_or_else(Instant::now, |origin| {
+                                crate::microphone_clock::chunk_time(origin, index)
+                            }),
+                            index,
+                            source: SourceRole::Default,
+                        });
                     });
                 };
-                let mut missing = missing;
-                while missing > 0 {
-                    let part = missing.min(CHUNK_SAMPLES);
-                    accumulator.push(&[0.0; CHUNK_SAMPLES][..part], &mut emit);
-                    missing -= part;
+                match &mut clock {
+                    None => write(resampled, None),
+                    Some(clock) => clock.push(resampled, now, |samples, origin| {
+                        write(samples, Some(origin));
+                    }),
                 }
-                accumulator.push(resampled, &mut emit);
             },
         )?;
 
