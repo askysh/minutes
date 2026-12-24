@@ -39,10 +39,12 @@ pub(crate) trait LoopbackSource: Send + 'static {
     fn is_current(&mut self, stream: &mut Self::Stream) -> bool;
 }
 
-/// What to do when a capture starts while Windows has no output device.
+/// What to do when a capture starts and no output device can be recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MissingDevice {
+    /// The start of a recording: fail with the reason.
     Refuse,
+    /// During a recording: send silence, and keep trying.
     WaitForOne,
 }
 
@@ -62,7 +64,8 @@ struct Shared {
 
 impl LoopbackCapture {
     /// The first chunk begins at `origin`, and the time to open the device becomes
-    /// silence. Returns when the first stream is open, or when none will be.
+    /// silence. With `Refuse`, this returns when the first stream is open, or when
+    /// none will be. With `WaitForOne`, it returns at once.
     pub(crate) fn start<S: LoopbackSource>(
         source: impl Fn(Role) -> S,
         sink: AudioSink,
@@ -99,7 +102,8 @@ impl LoopbackCapture {
         }
     }
 
-    /// Whether capture is lost for good. A device change does not count.
+    /// Whether a thread of the capture died, so that only a new capture can help.
+    /// A device that cannot be recorded does not count, because it is tried again.
     pub(crate) fn is_lost(&self) -> bool {
         self.shared.lost.load(Ordering::Acquire)
             || self.pump.as_ref().is_none_or(JoinHandle::is_finished)
@@ -182,21 +186,22 @@ impl Pump {
         }
         *self.shared.device() = self.engine.device();
         // With no opener, nothing can follow the next device change.
-        let stopped = self.default.thread.is_finished() || self.communications.thread.is_finished();
-        if stopped || self.engine.phase() == Phase::Lost {
+        if self.default.thread.is_finished() || self.communications.thread.is_finished() {
             self.shared.lost.store(true, Ordering::Release);
         }
     }
 
     fn startup_outcome(&self, missing: MissingDevice) -> Option<Result<(), OpenError>> {
-        match (self.engine.phase(), missing) {
-            (Phase::Running { .. }, _) => Some(Ok(())),
-            (Phase::WithoutDevice { .. }, MissingDevice::WaitForOne) => Some(Ok(())),
-            (Phase::WithoutDevice { .. }, MissingDevice::Refuse) => {
-                Some(Err(OpenError::NoOutputDevice))
+        if missing == MissingDevice::WaitForOne {
+            return Some(Ok(()));
+        }
+        match self.engine.phase() {
+            Phase::Running { .. } => Some(Ok(())),
+            Phase::WithoutDevice { .. } => Some(Err(OpenError::NoOutputDevice)),
+            _ if self.engine.has_given_up() => {
+                Some(Err(OpenError::Failed(self.engine.last_failure().into())))
             }
-            (Phase::Lost, _) => Some(Err(OpenError::Failed(self.engine.last_failure().into()))),
-            (Phase::Opening | Phase::Waiting { .. }, _) => None,
+            _ => None,
         }
     }
 }

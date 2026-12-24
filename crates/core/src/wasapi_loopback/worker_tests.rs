@@ -189,7 +189,7 @@ fn a_start_with_no_output_device_fails_unless_the_caller_can_wait() {
 #[test]
 fn a_start_that_keeps_failing_returns_the_reason() {
     let started = Instant::now();
-    let fixture = start(vec![Answer::Error], MissingDevice::WaitForOne);
+    let fixture = start(vec![Answer::Error], MissingDevice::Refuse);
     assert_eq!(
         fixture.capture.err(),
         Some(OpenError::Failed("refused".into()))
@@ -224,4 +224,16 @@ fn a_second_device_for_calls_is_opened_beside_the_default() {
         capture.device().as_deref() == Some("Speakers + Headset")
     });
     fixture.chunks.recv_timeout(PATIENCE).unwrap();
+}
+
+#[test]
+fn a_restart_during_a_recording_never_waits_and_never_ends_it() {
+    for answer in [Answer::Error, Answer::Hang, Answer::NoDevice] {
+        let started = Instant::now();
+        let fixture = start(vec![answer], MissingDevice::WaitForOne);
+        let capture = fixture.capture.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        wait_until("silence", || fixture.chunks.len() >= 5);
+        assert!(!capture.is_lost());
+    }
 }

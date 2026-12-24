@@ -25,10 +25,19 @@ const REAL_GAP: Duration = Duration::from_millis(40);
 /// How long to wait for late packets before silence takes their place.
 const SETTLE: Duration = Duration::from_millis(250);
 
-/// A capture time further than this from the arrival time is not believed.
-/// Windows can flag a timestamp as wrong, but cpal does not pass the flag on.
-const OLDEST_CAPTURE: Duration = Duration::from_millis(500);
-const NEWEST_CAPTURE: Duration = Duration::from_millis(100);
+/// Audio older than this can arrive after silence took its place. So it must be
+/// shorter than `SETTLE`.
+const OLDEST_CAPTURE: Duration = Duration::from_millis(200);
+
+/// A device whose packets are too old for this long is always that late, and its
+/// timestamps are corrected by that delay. A single late burst is not a delay.
+const STEADY_DELAY: Duration = Duration::from_millis(200);
+
+/// A capture time outside these limits is not believed at all. Windows can flag a
+/// timestamp as wrong, but cpal does not pass the flag on. A Bluetooth headset
+/// gives times up to 180 ms ahead for the first seconds after it wakes up.
+const NEWEST_CAPTURE: Duration = Duration::from_millis(250);
+const NONSENSE_AGE: Duration = Duration::from_secs(2);
 
 /// The clock runs on while the computer sleeps, but nothing is recorded then.
 /// The caller reports the time many times per second, so a longer silence from
@@ -49,17 +58,6 @@ impl LoopbackPacket {
     fn length(&self) -> Duration {
         Duration::from_secs_f64(self.samples.len() as f64 / f64::from(self.sample_rate))
     }
-
-    fn trusted_capture_time(&self) -> Instant {
-        let age = signed_nanos(self.received_at, self.captured_at);
-        let oldest = (OLDEST_CAPTURE + self.length()).as_nanos() as i128;
-        if (-(NEWEST_CAPTURE.as_nanos() as i128)..=oldest).contains(&age) {
-            return self.captured_at;
-        }
-        self.received_at
-            .checked_sub(self.length())
-            .unwrap_or(self.received_at)
-    }
 }
 
 /// Turns packets and the passing of time into an even 16 kHz mono signal.
@@ -72,6 +70,10 @@ pub(crate) struct LoopbackTimeline {
     covered_until: Instant,
     /// Put the next packet exactly where its timestamp says.
     realign: bool,
+    /// How much later than it says the current stream delivers its audio.
+    delay: Duration,
+    /// When the packets began to be too old.
+    late_since: Option<Instant>,
     resampler: Option<(u32, BandLimitedResampler)>,
 }
 
@@ -83,6 +85,8 @@ impl LoopbackTimeline {
             written: 0,
             covered_until: origin,
             realign: true,
+            delay: Duration::ZERO,
+            late_since: None,
             resampler: None,
         }
     }
@@ -97,18 +101,23 @@ impl LoopbackTimeline {
             written: i128::from(written),
             covered_until: self.origin + length,
             realign: true,
+            delay: Duration::ZERO,
+            late_since: None,
             resampler: None,
         }
     }
 
-    /// Append one packet to `out`, after silence for any time it skipped.
-    pub(crate) fn push(&mut self, packet: &LoopbackPacket, out: &mut Vec<f32>) {
+    /// Append one packet to `out`, after silence for any time it skipped. Returns
+    /// true for a gap in the middle of the sound, which is lost audio and no pause.
+    pub(crate) fn push(&mut self, packet: &LoopbackPacket, out: &mut Vec<f32>) -> bool {
         if packet.sample_rate == 0 || packet.samples.is_empty() {
-            return;
+            return false;
         }
         self.follow_clock(packet.received_at);
-        let captured_at = packet.trusted_capture_time();
+        let captured_at = self.capture_time(packet);
         let jump = signed_nanos(captured_at, self.covered_until).unsigned_abs();
+        let gap = !self.realign
+            && signed_nanos(captured_at, self.covered_until) >= REAL_GAP.as_nanos() as i128;
         let mut samples = &packet.samples[..];
         // Compare with the packet before, not with the total. The device clock
         // and the computer clock drift apart, and that is not lost audio.
@@ -125,6 +134,7 @@ impl LoopbackTimeline {
         }
         self.write_audio(samples, packet.sample_rate, out);
         self.covered_until = self.covered_until.max(captured_at + packet.length());
+        gap
     }
 
     /// Append silence for time that has passed with no packet.
@@ -146,6 +156,31 @@ impl LoopbackTimeline {
     /// A new stream starts: place its first packet by time, however short the gap.
     pub(crate) fn realign(&mut self) {
         self.realign = true;
+        self.delay = Duration::ZERO;
+        self.late_since = None;
+    }
+
+    /// The capture time of a packet, corrected if the device is always late.
+    fn capture_time(&mut self, packet: &LoopbackPacket) -> Instant {
+        let now = packet.received_at;
+        let age = now.checked_duration_since(packet.captured_at);
+        let early = packet.captured_at.saturating_duration_since(now);
+        if early > NEWEST_CAPTURE || age.is_some_and(|age| age > NONSENSE_AGE) {
+            return now.checked_sub(packet.length()).unwrap_or(now);
+        }
+        let age = age.unwrap_or_default();
+        if age + NEWEST_CAPTURE < self.delay {
+            // The packets are on time again.
+            self.realign();
+        }
+        if age.saturating_sub(self.delay) <= OLDEST_CAPTURE {
+            self.late_since = None;
+        } else if now.saturating_duration_since(*self.late_since.get_or_insert(now)) >= STEADY_DELAY
+        {
+            self.realign();
+            self.delay = age.saturating_sub(packet.length());
+        }
+        packet.captured_at + self.delay
     }
 
     fn follow_clock(&mut self, now: Instant) {

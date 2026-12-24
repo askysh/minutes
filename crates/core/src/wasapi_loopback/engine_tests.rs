@@ -219,7 +219,7 @@ fn a_lost_stream_is_announced_and_silence_continues() {
         session.refuse(last);
         session.idle(TICK_MS);
     }
-    assert_eq!(session.engine.phase(), Phase::Lost);
+    assert!(session.engine.has_given_up());
     session.assert_even_chunks();
     assert_eq!(
         session.notices,
@@ -456,4 +456,62 @@ fn a_fast_change_of_device_does_not_shift_the_audio_after_it() {
     session.idle(500);
     assert_eq!(session.level_at(resumes - 5), 0.0);
     assert_eq!(session.level_at(resumes + 5), 0.5);
+}
+
+#[test]
+fn a_lost_default_is_tried_again_until_it_works() {
+    let mut session = Session::running();
+    session.fail(default(1));
+    while session.now_ms < 120_000 {
+        let last = session.last_open(Role::Default);
+        session.refuse(last);
+        session.idle(TICK_MS);
+    }
+    let lost = |notice: &&Notice| matches!(notice, Notice::Lost { .. });
+    assert_eq!(session.notices.iter().filter(lost).count(), 1, "said once");
+    let tried = session.opens_of(Role::Default);
+    while session.opens_of(Role::Default) == tried {
+        session.idle(TICK_MS);
+        assert!(session.now_ms < 150_000, "never tried again");
+    }
+    let last = session.last_open(Role::Default);
+    session.open(last, "Speakers");
+    session.play(last, 1_000, 0.5);
+    assert!(!session.engine.has_given_up());
+    assert!(matches!(
+        session.notices.last(),
+        Some(Notice::Following { .. })
+    ));
+    session.assert_even_chunks();
+}
+
+#[test]
+fn only_overruns_that_lost_audio_are_counted() {
+    let mut session = Session::running();
+    let overrun = |session: &mut Session, stream| {
+        session.send(LoopbackEvent::Overrun { stream });
+    };
+    // Each stream starts with one, and a Bluetooth headset reports one with nearly
+    // every packet. No audio is missing.
+    for _ in 0..50 {
+        overrun(&mut session, default(1));
+        session.play(default(1), TICK_MS, 0.5);
+    }
+    session.engine.finish();
+    assert_eq!(session.engine.take_notices(), []);
+
+    for lost_ms in [60, 100, 200] {
+        session.now_ms += lost_ms;
+        overrun(&mut session, default(1));
+        session.play(default(1), 200, 0.5);
+    }
+    // Neither is a gap that Windows did not report, or a pause in the sound.
+    session.now_ms += 100;
+    session.play(default(1), 200, 0.5);
+    session.idle(2_000);
+    overrun(&mut session, default(1));
+    session.play(default(1), 200, 0.5);
+    session.engine.finish();
+    let notices = session.engine.take_notices();
+    assert_eq!(notices, [Notice::Overruns { count: 3 }]);
 }

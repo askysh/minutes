@@ -33,6 +33,8 @@ pub(crate) struct Lane {
     pub device: Option<String>,
     pub last_failure: String,
     last_running: Instant,
+    /// Windows said that audio is missing before the next packet.
+    overrun: bool,
 }
 
 impl Lane {
@@ -45,13 +47,23 @@ impl Lane {
             device: None,
             last_failure: "the output device did not respond".into(),
             last_running: now,
+            overrun: false,
         }
     }
 
-    pub(crate) fn push(&mut self, generation: u64, packet: &LoopbackPacket) {
-        if self.recovery.is_current(generation) {
-            self.timeline.push(packet, &mut self.samples);
+    /// Returns true when Windows dropped audio before this packet.
+    pub(crate) fn push(&mut self, generation: u64, packet: &LoopbackPacket) -> bool {
+        if !self.recovery.is_current(generation) {
+            return false;
         }
+        let gap = self.timeline.push(packet, &mut self.samples);
+        std::mem::take(&mut self.overrun) && gap
+    }
+
+    /// The first packet of each stream has this mark, and a Bluetooth headset sets
+    /// it on nearly every packet. It counts only with a gap in the timestamps.
+    pub(crate) fn overrun(&mut self, generation: u64) {
+        self.overrun |= self.recovery.is_current(generation);
     }
 
     /// Returns false for a stream that is no longer wanted.

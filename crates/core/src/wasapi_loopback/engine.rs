@@ -10,7 +10,7 @@ use crate::streaming::{compute_rms, AudioChunk, ChunkAccumulator, SourceRole};
 use crate::system_audio_backend::AudioSink;
 use std::time::{Duration, Instant};
 
-/// Pause before the communications device is tried again after it was given up.
+/// Pause before a device is tried again after it was given up.
 const LOST_RETRY: Duration = Duration::from_secs(10);
 
 /// News from a stream.
@@ -30,6 +30,10 @@ pub(crate) enum LoopbackEvent {
     StreamFailed {
         stream: StreamId,
         reason: String,
+    },
+    /// Windows dropped audio because it was not read in time.
+    Overrun {
+        stream: StreamId,
     },
 }
 
@@ -56,6 +60,9 @@ pub(crate) enum Notice {
     ChunksDropped {
         count: u64,
     },
+    Overruns {
+        count: u64,
+    },
 }
 
 pub(crate) struct LoopbackEngine {
@@ -67,8 +74,10 @@ pub(crate) struct LoopbackEngine {
     chunks: ChunkAccumulator,
     sink: AudioSink,
     dropped_chunks: u64,
+    overruns: u64,
     interrupted: bool,
     without_device: bool,
+    default_lost: bool,
     communications_lost: bool,
     notices: Vec<Notice>,
 }
@@ -84,8 +93,10 @@ impl LoopbackEngine {
             chunks: ChunkAccumulator::new(),
             sink,
             dropped_chunks: 0,
+            overruns: 0,
             interrupted: false,
             without_device: false,
+            default_lost: false,
             communications_lost: false,
             notices: Vec::new(),
         }
@@ -93,13 +104,12 @@ impl LoopbackEngine {
 
     pub(crate) fn handle(&mut self, event: LoopbackEvent, now: Instant) {
         match event {
-            LoopbackEvent::Packet { stream, packet } => match stream.role {
-                Role::Default => self.default.push(stream.generation, &packet),
-                Role::Communications if self.joined => {
-                    self.communications.push(stream.generation, &packet);
+            LoopbackEvent::Packet { stream, packet } => {
+                if stream.role == Role::Default || self.joined {
+                    let lost_audio = self.lane(stream).push(stream.generation, &packet);
+                    self.overruns += u64::from(lost_audio);
                 }
-                Role::Communications => {}
-            },
+            }
             LoopbackEvent::Opened { stream, device } => {
                 if self.lane(stream).opened(stream.generation, device, now) {
                     self.follow_opened(stream.role);
@@ -127,6 +137,9 @@ impl LoopbackEngine {
                     self.notices.push(Notice::Interrupted { reason });
                 }
             }
+            LoopbackEvent::Overrun { stream } => {
+                self.lane(stream).overrun(stream.generation);
+            }
         }
         self.mix();
     }
@@ -147,9 +160,16 @@ impl LoopbackEngine {
         let mut opens = Vec::new();
         match self.default.poll(now) {
             Some(Ok(stream)) => opens.push(stream),
-            Some(Err(GaveUp)) => self.notices.push(Notice::Lost {
-                reason: self.default.last_failure.clone(),
-            }),
+            Some(Err(GaveUp)) => {
+                // The microphone still records, so the recording goes on.
+                self.default.recovery.start_over(now + LOST_RETRY);
+                self.interrupted = true;
+                if !std::mem::replace(&mut self.default_lost, true) {
+                    self.notices.push(Notice::Lost {
+                        reason: self.default.last_failure.clone(),
+                    });
+                }
+            }
             None => {}
         }
         match self.communications.poll(now) {
@@ -177,11 +197,21 @@ impl LoopbackEngine {
                 count: self.dropped_chunks,
             });
         }
+        if self.overruns > 0 {
+            self.notices.push(Notice::Overruns {
+                count: self.overruns,
+            });
+        }
     }
 
-    /// The state of the default device, which decides if capture is lost.
+    /// The state of the default device.
     pub(crate) fn phase(&self) -> Phase {
         self.default.recovery.phase()
+    }
+
+    /// Whether the default device could not be opened for a long time.
+    pub(crate) fn has_given_up(&self) -> bool {
+        self.default_lost
     }
 
     /// The devices that are recorded now.
@@ -213,6 +243,7 @@ impl LoopbackEngine {
         match role {
             Role::Default => {
                 self.without_device = false;
+                self.default_lost = false;
                 if std::mem::take(&mut self.interrupted) {
                     self.notices.push(Notice::Following { device });
                 }

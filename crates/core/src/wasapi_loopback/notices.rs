@@ -29,12 +29,17 @@ pub(super) fn report(notice: &Notice) {
         Notice::Lost { reason } => (
             "error",
             "system_audio_lost",
-            format!("System audio capture is lost: {reason}"),
+            format!("System audio cannot be recorded now: {reason}. The call side of the recording is silent. The microphone is still recorded, and Minutes keeps trying."),
         ),
         Notice::CommunicationsLost { reason } => (
             "error",
             "system_audio_communications_lost",
             format!("The Windows communications device cannot be recorded: {reason}. A call that plays there is missing from the recording. The default output device is still recorded."),
+        ),
+        Notice::Overruns { count } => (
+            "warn",
+            "system_audio_overruns",
+            format!("System audio has {count} short gaps, because the computer was too busy. They are silence in the recording."),
         ),
         Notice::ChunksDropped { count } => (
             "warn",

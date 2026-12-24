@@ -179,13 +179,13 @@ fn a_new_stream_after_a_gap_too_short_to_count_as_lost_audio_is_still_aligned() 
 fn timestamps_that_go_backwards_do_not_repeat_time() {
     let mut recording = Recording::new();
     recording.play(ms(0), ms(1_000), 16_000, 0.25);
-    // The stamps step back 200 ms. That time is already written.
+    // The stamps step back 150 ms. That time is already written.
     for index in 0..100_u64 {
         let at = ms(1_000 + index * 10);
-        let stamp = recording.origin + at - ms(200);
+        let stamp = recording.origin + at - ms(150);
         recording.stamped_packet(stamp, at, 16_000, 0.75);
     }
-    recording.assert_length(ms(1_800));
+    recording.assert_length(ms(1_850));
     assert_eq!(recording.out[..16_000], vec![0.25; 16_000]);
 }
 
@@ -269,4 +269,86 @@ fn a_fork_puts_audio_at_the_same_time_as_the_original() {
     recording.play(ms(1_500), ms(500), 48_000, 0.75);
     recording.assert_level_starts_at(0.75, ms(1_500));
     recording.assert_length(ms(2_000));
+}
+
+/// Share of ten seconds of tone that survives when every packet arrives `age`
+/// after it was captured, with the clock running between the packets.
+fn kept_at_age(age: impl Fn(u64) -> Duration) -> f64 {
+    let mut recording = Recording::new();
+    for index in 0..1_000_u64 {
+        let captured_at = recording.origin + ms(1_000 + index * 10);
+        let received_at = captured_at + age(index);
+        for early in [6, 3, 0] {
+            let now = received_at - ms(early);
+            recording.timeline.advance(now, &mut recording.out);
+        }
+        let packet = LoopbackPacket {
+            captured_at,
+            received_at,
+            sample_rate: 16_000,
+            samples: vec![0.5; 160],
+        };
+        recording.timeline.push(&packet, &mut recording.out);
+    }
+    let length = recording.out.len() as f64 / 16_000.0;
+    assert!((10.7..=11.8).contains(&length), "{length} s for 11 s");
+    let loud = recording.out.iter().filter(|sample| **sample == 0.5);
+    loud.count() as f64 / 160_000.0
+}
+
+#[test]
+fn a_device_with_old_timestamps_is_recorded_and_not_silent() {
+    for age in (0..=600).step_by(10) {
+        let steady = kept_at_age(|_| ms(10 + age));
+        assert!(steady >= 0.94, "{age} ms: {steady}");
+        let jitter = kept_at_age(|index| ms(10 + age + [0, 9, 4, 12, 1][index as usize % 5]));
+        assert!(jitter >= 0.94, "{age} ms with jitter: {jitter}");
+    }
+}
+
+#[test]
+fn one_late_burst_does_not_move_the_audio_after_it() {
+    let mut recording = Recording::new();
+    recording.play(ms(0), ms(1_000), 16_000, 0.25);
+    // The callback thread stalls, and then 20 packets arrive at once.
+    let received_at = recording.origin + ms(1_210);
+    recording.timeline.advance(received_at, &mut recording.out);
+    for index in 0..20_u64 {
+        let packet = LoopbackPacket {
+            captured_at: recording.origin + ms(1_000 + index * 10),
+            received_at,
+            sample_rate: 16_000,
+            samples: vec![0.25; 160],
+        };
+        recording.timeline.push(&packet, &mut recording.out);
+    }
+    recording.play(ms(1_200), ms(1_000), 16_000, 0.75);
+    recording.assert_level_starts_at(0.75, ms(1_200));
+    recording.assert_length(ms(2_200));
+}
+
+#[test]
+fn a_headset_that_wakes_up_with_future_timestamps_loses_nothing() {
+    let mut recording = Recording::new();
+    let mut at = 0_u64;
+    // Measured on a WH-1000XM5: packets come faster at first, until their time is
+    // 180 ms ahead. After two seconds there is a gap, and then they are on time.
+    for index in 0..200_u64 {
+        let ahead = (index * 5).min(180);
+        let received_at = recording.origin + ms(index * 10 + 200 - ahead);
+        recording.timeline.advance(received_at, &mut recording.out);
+        let packet = LoopbackPacket {
+            captured_at: recording.origin + ms(200 + index * 10),
+            received_at,
+            sample_rate: 16_000,
+            samples: vec![0.25; 160],
+        };
+        recording.timeline.push(&packet, &mut recording.out);
+        at = 200 + index * 10;
+    }
+    let loud = |out: &[f32]| out.iter().filter(|sample| **sample == 0.25).count();
+    assert_eq!(loud(&recording.out), 32_000);
+    recording.assert_level_starts_at(0.25, ms(200));
+    recording.play(ms(at + 414), ms(1_000), 16_000, 0.75);
+    recording.assert_level_starts_at(0.75, ms(at + 414));
 }

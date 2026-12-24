@@ -198,10 +198,12 @@ impl Callbacks {
                     let _ = events.send(LoopbackEvent::Packet { stream, packet });
                 },
                 move |error: cpal::Error| {
-                    if ends_the_stream(error.kind()) {
+                    if error.kind() == ErrorKind::Xrun {
+                        let _ = errors.send(LoopbackEvent::Overrun { stream });
+                    } else if ends_the_stream(error.kind()) {
                         let _ = errors.send(LoopbackEvent::StreamFailed {
                             stream,
-                            reason: error.to_string(),
+                            reason: in_words(&error),
                         });
                     }
                 },
@@ -248,7 +250,15 @@ impl StreamClock {
 }
 
 fn failed(error: cpal::Error) -> OpenError {
-    OpenError::Failed(error.to_string())
+    OpenError::Failed(in_words(&error))
+}
+
+fn in_words(error: &cpal::Error) -> String {
+    match error.kind() {
+        ErrorKind::DeviceBusy => "another app uses the output device in exclusive mode, and Windows then lets no other app record it".into(),
+        ErrorKind::StreamInvalidated => "the output device changed".into(),
+        _ => error.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +276,14 @@ mod tests {
         assert_eq!(later, clock.instant + Duration::new(1, 500));
         let earlier = clock.to_instant(StreamInstant::new(999, 0));
         assert_eq!(earlier, clock.instant - Duration::from_secs(1));
+    }
+
+    #[test]
+    fn an_output_in_exclusive_mode_is_explained_in_words() {
+        let busy = failed(ErrorKind::DeviceBusy.into());
+        assert!(matches!(busy, OpenError::Failed(reason) if reason.contains("exclusive mode")));
+        let changed = in_words(&ErrorKind::StreamInvalidated.into());
+        assert_eq!(changed, "the output device changed");
     }
 
     #[test]
