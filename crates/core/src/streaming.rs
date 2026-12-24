@@ -1,4 +1,5 @@
 use crate::error::CaptureError;
+use crate::microphone_clock::MicrophoneClock;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -260,6 +261,19 @@ impl AudioStream {
     /// Returns a stream handle with a channel receiver for audio chunks.
     /// Chunks arrive at ~10Hz (100ms each at 16kHz = 1600 samples).
     pub fn start(device_override: Option<&str>) -> Result<Self, CaptureError> {
+        Self::open(device_override, None)
+    }
+
+    /// Like `start`, but silence takes the place of audio that the device lost. Use
+    /// it when another source of the recording is placed by the clock.
+    pub(crate) fn start_on_clock(device_override: Option<&str>) -> Result<Self, CaptureError> {
+        Self::open(device_override, Some(MicrophoneClock::new()))
+    }
+
+    fn open(
+        device_override: Option<&str>,
+        mut clock: Option<MicrophoneClock>,
+    ) -> Result<Self, CaptureError> {
         let host = crate::capture::cached_default_host();
         let device = crate::capture::select_input_device(host, device_override)?;
 
@@ -276,7 +290,7 @@ impl AudioStream {
             &stop,
             &err_flag,
             move |resampled: &[f32]| {
-                accumulator.push(resampled, |index, samples| {
+                let mut emit = |index, samples: Vec<f32>| {
                     let rms = compute_rms(&samples);
                     let level = (rms * 2000.0).min(100.0) as u32;
                     STREAM_AUDIO_LEVEL.store(level, Ordering::Relaxed);
@@ -287,7 +301,16 @@ impl AudioStream {
                         index,
                         source: SourceRole::Default,
                     });
-                });
+                };
+                if let Some(clock) = &mut clock {
+                    let mut missing = clock.missing_before(resampled, Instant::now());
+                    while missing > 0 {
+                        let part = missing.min(CHUNK_SAMPLES);
+                        accumulator.push(&[0.0; CHUNK_SAMPLES][..part], &mut emit);
+                        missing -= part;
+                    }
+                }
+                accumulator.push(resampled, &mut emit);
             },
         )?;
 
