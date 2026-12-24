@@ -4280,6 +4280,11 @@ pub fn detect_loopback_device() -> Option<String> {
         .map(|d| d.name)
 }
 
+#[cfg(feature = "streaming")]
+#[doc(hidden)]
+#[path = "capture_device_check.rs"]
+pub mod device_check;
+
 #[cfg(test)]
 #[path = "capture_device_tests.rs"]
 mod device_tests;

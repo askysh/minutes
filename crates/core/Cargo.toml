@@ -157,6 +157,10 @@ name = "record_call_stems"
 required-features = ["streaming"]
 
 [[example]]
+name = "device_recovery_check"
+required-features = ["streaming"]
+
+[[example]]
 name = "dogfood_vad_engines"
 required-features = ["streaming", "whisper"]
 
