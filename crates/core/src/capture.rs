@@ -7,8 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(feature = "streaming")]
+use crate::microphone_clock::CHUNK_AGE;
 use crate::microphone_recovery::{
     drop_in_background, stand_in, Microphone, MicrophoneRecovery, MicrophoneSource, Side, BREAK,
+    NO_FIRST_AUDIO, PATIENCE,
 };
 #[cfg(feature = "streaming")]
 use crate::streaming::{AudioChunk, AudioStream};
@@ -1334,9 +1337,6 @@ fn write_capture_samples<W: std::io::Write + std::io::Seek>(
     sample_count.fetch_add(written, Ordering::Relaxed);
 }
 
-/// How long to wait for a microphone. A Bluetooth headset needs about a second.
-const MICROPHONE_START_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
-
 /// The microphones of a recording that has no call side.
 struct OnlyMicrophones {
     microphones: Microphones,
@@ -1361,7 +1361,7 @@ impl MicrophoneSource for OnlyMicrophones {
         let opened = Instant::now();
         while input.packets() == 0 {
             let stopped = self.stop.load(Ordering::Relaxed) || input.has_error();
-            if stopped || opened.elapsed() >= MICROPHONE_START_LIMIT {
+            if stopped || opened.elapsed() >= NO_FIRST_AUDIO {
                 return Err(sent_no_audio(&input.name));
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -1860,7 +1860,8 @@ impl PendingSourceSlots {
             let by_clock = now_slot.unwrap_or(0).saturating_sub(chunk.index);
             self.shift = self.shift.max(by_clock);
         }
-        self.heard = Some(chunk.timestamp);
+        // The last chunk from before the computer slept can arrive after `skip_sleep`.
+        self.heard = self.heard.max(Some(chunk.timestamp));
         chunk.index + self.shift
     }
 
@@ -1892,6 +1893,8 @@ struct DualSourceSlots {
     voice_delay: u64,
     /// The sides are opened again one by one, and the clock says where they go on.
     by_time: bool,
+    /// The clock of this system goes on while the computer sleeps, as on Windows.
+    counts_sleep: bool,
     checked: Option<Instant>,
 }
 
@@ -1903,6 +1906,7 @@ impl DualSourceSlots {
             chunk.samples.fill(0.0);
         }
         if self.by_time {
+            self.skip_sleep(chunk.timestamp);
             let slot = self.voice.place(&chunk, self.slot_at(chunk.timestamp));
             return self.queue_by_time(slot, chunk, |slots| &mut slots.voice);
         }
@@ -1912,12 +1916,17 @@ impl DualSourceSlots {
             }
         }
         let slot = dual_source_slot_for_chunk(self.slot_base, &chunk) + self.voice_delay;
-        self.next_slot.get_or_insert(slot);
-        self.voice.insert(slot, chunk.samples);
+        if slot >= *self.next_slot.get_or_insert(slot) {
+            self.voice.insert(slot, chunk.samples);
+        } else {
+            // A new microphone also has some audio from before it was taken.
+            self.voice.last = self.voice.last.max(Some(slot));
+        }
     }
 
     fn queue_system(&mut self, chunk: AudioChunk) {
         if self.by_time {
+            self.skip_sleep(chunk.timestamp);
             let slot = self.system.place(&chunk, self.slot_at(chunk.timestamp));
             return self.queue_by_time(slot, chunk, |slots| &mut slots.system);
         }
@@ -1954,6 +1963,9 @@ impl DualSourceSlots {
     ) -> bool {
         let [voice, system] = [voice_rx, system_rx].map(|side| side.try_iter().collect::<Vec<_>>());
         if self.by_time {
+            for newest in [voice.last(), system.last()].into_iter().flatten() {
+                self.skip_sleep(newest.timestamp);
+            }
             // The newest chunk says it best where a stream joins: the first packets of a
             // device can come late, and then faster than the time.
             if let Some(newest) = voice.last().filter(|_| self.voice.joins) {
@@ -1996,8 +2008,9 @@ impl DualSourceSlots {
         self.voice.last.max(self.system.last)
     }
 
-    /// Where a microphone joins the call side, which has counted since `origin`. The
-    /// call side does not count the time that the computer slept, and the clock does.
+    /// Where a microphone joins the call side. The origin already leaves out the time
+    /// that the computer slept. If that is ever wrong, a place near the end is better
+    /// than hours of silence.
     fn join_slot(&self, by_clock: u64) -> u64 {
         const AWAKE: u64 = 90;
         match self.system.last {
@@ -2058,13 +2071,15 @@ impl DualSourceSlots {
         }
     }
 
-    /// Windows counts the time that the computer slept, and the audio does not have it.
+    /// The files do not have the time that the computer slept, so both sides count on
+    /// from now.
     fn skip_sleep(&mut self, now: Instant) {
         const ASLEEP: std::time::Duration = std::time::Duration::from_secs(9);
-        let passed = now.saturating_duration_since(self.checked.replace(now).unwrap_or(now));
-        if cfg!(target_os = "windows") && passed >= ASLEEP {
+        let checked = self.checked.max(Some(now));
+        let before = std::mem::replace(&mut self.checked, checked).unwrap_or(now);
+        if self.counts_sleep && now.saturating_duration_since(before) >= ASLEEP {
             for side in [&mut self.voice, &mut self.system] {
-                side.heard = side.heard.map(|heard| heard + passed);
+                side.heard = side.heard.map(|_| now);
             }
         }
     }
@@ -2101,10 +2116,10 @@ impl DualSourceSlots {
     }
 }
 
-/// The age of a chunk's first sample when the chunk is complete: the chunk itself
-/// and one device packet.
+/// How long the call side waits for the microphone at the start of a recording, and how
+/// long a call side that is opened again has for its first audio.
 #[cfg(feature = "streaming")]
-const CHUNK_AGE: std::time::Duration = std::time::Duration::from_millis(110);
+const START_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A stream that joins has so many chunks when the mixer places it. They wait in the
 /// channel, so none of them is lost.
@@ -2225,7 +2240,6 @@ impl Microphones {
 
     /// The device for this attempt. Others stand in for a wanted one that keeps failing.
     fn select(&self, attempt: u32) -> Result<cpal::Device, CaptureError> {
-        const PATIENCE: u32 = 2;
         let other = stand_in(attempt, PATIENCE).and_then(|index| self.other_device(index));
         match other.or_else(|| self.wanted_device()) {
             Some(device) => Ok(device),
@@ -2238,13 +2252,21 @@ impl Microphones {
     }
 }
 
-/// The microphones that work now. A USB headset is one device for both directions on
-/// macOS.
+/// The description of a device. cpal panics when a driver does not answer as it
+/// should, and one bad device must not hide the others.
+pub(crate) fn describe(device: &cpal::Device) -> Option<cpal::DeviceDescription> {
+    use cpal::traits::DeviceTrait;
+    let ask = std::panic::AssertUnwindSafe(|| device.description().ok());
+    std::panic::catch_unwind(ask).ok()?
+}
+
+/// The microphones that work now. None of them is opened. A USB headset is one device
+/// for both directions on macOS.
 fn microphones() -> impl Iterator<Item = (cpal::Device, cpal::DeviceDescription)> {
-    use cpal::traits::{DeviceTrait, HostTrait};
+    use cpal::traits::HostTrait;
     let devices = cached_default_host().devices().into_iter().flatten();
     devices.filter_map(|device| {
-        let description = device.description().ok()?;
+        let description = describe(&device)?;
         (description.direction() != cpal::DeviceDirection::Output).then_some((device, description))
     })
 }
@@ -2296,9 +2318,9 @@ impl MicrophoneSource for CallMicrophones {
         };
         let give_up = || self.stop.load(Ordering::Relaxed) || stream.has_error();
         let heard = if self.on_clock {
-            first_sample_time(&stream.receiver, MICROPHONE_START_LIMIT, give_up).map(drop)
+            first_sample_time(&stream.receiver, NO_FIRST_AUDIO, give_up).map(drop)
         } else {
-            first_chunks(&stream.receiver, MICROPHONE_START_LIMIT, give_up)
+            first_chunks(&stream.receiver, NO_FIRST_AUDIO, give_up)
         };
         heard.ok_or_else(|| sent_no_audio(&stream.device_name))?;
         Ok(stream)
@@ -2315,6 +2337,7 @@ struct CallSide {
     /// Says whether something plays, for a side that sends nothing while nothing does.
     plays: Option<fn() -> bool>,
     idle: std::cell::Cell<IdleTime>,
+    first_audio: Option<Instant>,
 }
 
 #[cfg(feature = "streaming")]
@@ -2350,6 +2373,7 @@ impl CallSide {
                 checked: Instant::now(),
                 something_plays: true,
             }),
+            first_audio: None,
         }
     }
 }
@@ -2385,6 +2409,10 @@ impl Microphone for CallSide {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn first_audio(&self) -> Option<Instant> {
+        self.first_audio
     }
 }
 
@@ -2431,13 +2459,16 @@ impl MicrophoneSource for CallSource {
             self.plan.call_override.clone(),
         )?;
         let (sink, chunks) = crossbeam_channel::bounded(DUAL_SYSTEM_QUEUE_CAPACITY);
-        let side = CallSide::new(backend.start_at(sink, origin)?, chunks, &self.plan, output);
+        let mut side = CallSide::new(backend.start_at(sink, origin)?, chunks, &self.plan, output);
         let is_quiet = || side.plays.is_some_and(|plays| !plays());
         let give_up = || self.stop.load(Ordering::Relaxed) || side.has_error() || is_quiet();
-        let heard = first_chunks(&side.chunks, MICROPHONE_START_LIMIT, give_up);
+        let heard = first_chunks(&side.chunks, START_LIMIT, give_up);
         if heard.is_none() && (side.has_error() || !is_quiet()) {
             return Err(sent_no_audio(&side.name));
         }
+        const HEARD: std::time::Duration =
+            std::time::Duration::from_millis(JOIN_CHUNKS as u64 * 100);
+        side.first_audio = heard.and_then(|()| Instant::now().checked_sub(HEARD));
         Ok(side)
     }
 }
@@ -2527,6 +2558,7 @@ fn record_to_wav_dual_source(
     )?;
     let mut slots = DualSourceSlots {
         by_time: !on_clock,
+        counts_sleep: cfg!(target_os = "windows"),
         ..Default::default()
     };
     let output = plan.output();
@@ -2536,16 +2568,18 @@ fn record_to_wav_dual_source(
         // The voice stem begins with the first sample that the microphone delivers,
         // so the call side begins at that same moment.
         let voice = &voice_stream.as_ref().expect("voice stream").receiver;
-        let first = first_sample_time(voice, MICROPHONE_START_LIMIT, || {
-            stop_flag.load(Ordering::Relaxed)
-        });
+        let first = first_sample_time(voice, START_LIMIT, || stop_flag.load(Ordering::Relaxed));
         if first.is_none() && !stop_flag.load(Ordering::Relaxed) {
             report_capture(
                 "microphone_late",
                 "The microphone is slow to start. The call side is recorded already, and the microphone joins at the right time.",
             );
         }
-        system_origin = first.unwrap_or_else(Instant::now);
+        // The clock of the microphone knows it better than the arrival of the chunk.
+        let began = voice_stream.as_ref().and_then(Microphone::first_audio);
+        system_origin = first
+            .map(|arrived| began.unwrap_or(arrived))
+            .unwrap_or_else(Instant::now);
         slots.clock_origin = Some(system_origin);
         system_backend.start_at(system_tx, system_origin)?
     } else {
@@ -2639,6 +2673,8 @@ fn record_to_wav_dual_source(
 
         // One side can fail while the other works. The side that works does not notice,
         // and the other one is opened again.
+        let origin = call_side.as_ref().and_then(|side| side.stream.origin());
+        system_origin = origin.unwrap_or(system_origin);
         if let Some(retired) = microphone.poll(&mut voice_stream, system_origin, Instant::now()) {
             let origin = voice_stream.as_ref().map(|_| system_origin);
             slots.change_microphone(retired.as_ref(), origin, crate::streaming::is_mic_muted);
@@ -5721,7 +5757,6 @@ mod tests {
         }
     }
 
-    /// A tap that begins late counts from the first slot, as always.
     #[cfg(feature = "streaming")]
     #[test]
     fn a_mac_call_with_no_device_change_only_counts_chunks() {
@@ -5735,7 +5770,7 @@ mod tests {
             // The clock of the microphone runs a little slow, and that of the tap fast.
             let jitter = [0, 70, 20, 250][index as usize % 4];
             slots.queue_voice(test_chunk(index, 0.1, after(index * 101 + jitter)), false);
-            let call = after(3_000 + index * 99 + jitter);
+            let call = after(150 + index * 99 + jitter);
             slots.queue_system(test_chunk(index, 0.2, call));
         }
         assert_eq!((slots.voice.shift, slots.system.shift), (0, 0));
@@ -5793,11 +5828,56 @@ mod tests {
         assert_eq!(queue.samples.len(), 320 + 16_000 + 8_000 + 16_000 + 160);
     }
 
-    /// The tap waited for the first sound of the call, and then it had nothing to send for
-    /// some time. The rest of the call must not be older than what is written already.
+    /// The clock of Windows counts the sleep and that of macOS does not. The last chunks
+    /// from before the sleep can arrive after it.
     #[cfg(feature = "streaming")]
     #[test]
-    fn a_tap_that_began_late_loses_nothing_after_a_quiet_time() {
+    fn a_call_that_is_placed_by_time_does_not_hold_the_time_of_sleep() {
+        let origin = Instant::now();
+        for (counts_sleep, slept) in [(false, 0), (true, 3_600_000)] {
+            let at = |slot: u64| {
+                let slept = if slot >= 40 { slept } else { 0 };
+                origin + std::time::Duration::from_millis(slot * 100 + slept)
+            };
+            let stems = stem_levels(|slots, writers, stats| {
+                slots.by_time = true;
+                slots.counts_sleep = counts_sleep;
+                for slot in 0..100 {
+                    // The headset is away from slot 60 on, and back at slot 70.
+                    let voice = match slot {
+                        0..=59 => Some(slot),
+                        70.. => Some(slot - 70),
+                        _ => None,
+                    };
+                    if slot == 60 || slot == 70 {
+                        slots.change_microphone(None, None, || false);
+                    }
+                    if let Some(index) = voice {
+                        slots.queue_voice(test_chunk(index, 0.1, at(slot)), false);
+                    }
+                    // This chunk is from before the sleep, and the one above is not.
+                    if slot == 40 {
+                        slots.queue_system(test_chunk(39, 0.2, at(39)));
+                    }
+                    if slot != 39 {
+                        slots.queue_system(test_chunk(slot, 0.2, at(slot)));
+                    }
+                    let complete = slots.complete_slot(at(slot), false);
+                    slots
+                        .flush_through(complete, writers, &None, stats)
+                        .unwrap();
+                }
+            });
+            assert_eq!(stems[0], levels(100, 10, &[0..60, 70..100]));
+            assert_eq!(stems[1], levels(100, 20, &[0..100]));
+        }
+    }
+
+    /// The tap had nothing to send for some time. The rest of the call must not be older
+    /// than what is written already.
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn a_tap_that_was_quiet_loses_nothing_after_that() {
         let origin = Instant::now();
         let at = |slot: u64| origin + std::time::Duration::from_millis(slot * 100);
         let [voice, call] = stem_levels(|slots, writers, stats| {
@@ -5805,7 +5885,7 @@ mod tests {
             let mut sent = 0;
             for slot in 0..150 {
                 slots.queue_voice(test_chunk(slot, 0.1, at(slot)), false);
-                if (50..70).contains(&slot) || slot >= 100 {
+                if slot < 20 || slot >= 100 {
                     slots.queue_system(test_chunk(sent, 0.2, at(slot)));
                     sent += 1;
                 }
@@ -5816,8 +5896,7 @@ mod tests {
             }
         });
         assert_eq!(voice, [10; 150]);
-        let expected = [vec![20; 20], vec![0; 80], vec![20; 50]].concat();
-        assert_eq!(call, expected);
+        assert_eq!(call, levels(150, 20, &[0..20, 100..150]));
     }
 
     /// A tap that sends nothing is broken only while something plays.
@@ -5856,6 +5935,7 @@ mod tests {
                     checked: long_ago,
                     something_plays: true,
                 }),
+                first_audio: None,
             };
             assert_eq!(side.packets() < side.packets(), moves);
         }
@@ -6585,3 +6665,7 @@ mod stem_content_tests {
         assert!(!at.looks_zero_stuffed());
     }
 }
+
+#[cfg(all(test, feature = "streaming"))]
+#[path = "capture_headset_review_tests.rs"]
+mod headset_review_tests;

@@ -3,7 +3,7 @@ use crate::microphone_clock::MicrophoneClock;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 // ──────────────────────────────────────────────────────────────
@@ -256,6 +256,8 @@ pub struct AudioStream {
     pub device_name: String,
     device_id: Option<cpal::DeviceId>,
     packets: Arc<AtomicU64>,
+    /// The time of the first sample.
+    first_sample: Arc<OnceLock<Instant>>,
 }
 
 impl AudioStream {
@@ -295,6 +297,8 @@ impl AudioStream {
 
         let packets = Arc::new(AtomicU64::new(0));
         let packet_count = Arc::clone(&packets);
+        let first_sample = Arc::new(OnceLock::new());
+        let began = Arc::clone(&first_sample);
 
         let mut accumulator = ChunkAccumulator::new();
 
@@ -304,6 +308,12 @@ impl AudioStream {
             &err_flag,
             move |resampled: &[f32]| {
                 packet_count.fetch_add(1, Ordering::Relaxed);
+                let now = Instant::now();
+                let missing = clock
+                    .as_mut()
+                    .map_or(0, |clock| clock.missing_before(resampled, now));
+                let origin = clock.as_ref().and_then(MicrophoneClock::origin);
+                let _ = began.set(origin.unwrap_or(now));
                 let mut emit = |index, samples: Vec<f32>| {
                     let rms = compute_rms(&samples);
                     let level = (rms * 2000.0).min(100.0) as u32;
@@ -311,18 +321,18 @@ impl AudioStream {
                     let _ = tx.try_send(AudioChunk {
                         samples,
                         rms,
-                        timestamp: Instant::now(),
+                        timestamp: origin.map_or_else(Instant::now, |origin| {
+                            crate::microphone_clock::chunk_time(origin, index)
+                        }),
                         index,
                         source: SourceRole::Default,
                     });
                 };
-                if let Some(clock) = &mut clock {
-                    let mut missing = clock.missing_before(resampled, Instant::now());
-                    while missing > 0 {
-                        let part = missing.min(CHUNK_SAMPLES);
-                        accumulator.push(&[0.0; CHUNK_SAMPLES][..part], &mut emit);
-                        missing -= part;
-                    }
+                let mut missing = missing;
+                while missing > 0 {
+                    let part = missing.min(CHUNK_SAMPLES);
+                    accumulator.push(&[0.0; CHUNK_SAMPLES][..part], &mut emit);
+                    missing -= part;
                 }
                 accumulator.push(resampled, &mut emit);
             },
@@ -340,6 +350,7 @@ impl AudioStream {
             device_name,
             device_id: cpal::traits::DeviceTrait::id(device).ok(),
             packets,
+            first_sample,
         })
     }
 
@@ -370,6 +381,10 @@ impl crate::microphone_recovery::Microphone for AudioStream {
 
     fn name(&self) -> &str {
         &self.device_name
+    }
+
+    fn first_audio(&self) -> Option<Instant> {
+        self.first_sample.get().copied()
     }
 }
 

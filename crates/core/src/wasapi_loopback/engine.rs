@@ -36,6 +36,10 @@ pub(crate) enum LoopbackEvent {
     Overrun {
         stream: StreamId,
     },
+    /// Comes before `Opened`: the stream records another device than the one to follow.
+    StandsIn {
+        stream: StreamId,
+    },
 }
 
 /// Something the user must be able to find out about the recording.
@@ -45,6 +49,11 @@ pub(crate) enum Notice {
         reason: String,
     },
     Following {
+        device: String,
+    },
+    /// The default device cannot be recorded, and this one is recorded in its place.
+    /// The call may still play on the default one, so it can be missing.
+    StandIn {
         device: String,
     },
     /// Call apps play on another device than the default, and it is recorded too.
@@ -113,7 +122,7 @@ impl LoopbackEngine {
             }
             LoopbackEvent::Opened { stream, device } => {
                 if self.lane(stream).opened(stream.generation, device, now) {
-                    self.follow_opened(stream.role);
+                    self.follow_opened(stream);
                 }
             }
             LoopbackEvent::OpenFailed { stream, error } => {
@@ -137,6 +146,9 @@ impl LoopbackEngine {
                 {
                     self.notices.push(Notice::Interrupted { reason });
                 }
+            }
+            LoopbackEvent::StandsIn { stream } => {
+                self.lane(stream).stand_in = Some(stream.generation);
             }
             LoopbackEvent::Overrun { stream } => {
                 self.lane(stream).overrun(stream.generation);
@@ -205,6 +217,11 @@ impl LoopbackEngine {
         }
     }
 
+    /// The time of the first sample. See `LoopbackTimeline::origin`.
+    pub(crate) fn origin(&self) -> Instant {
+        self.default.timeline.origin()
+    }
+
     /// The attempts to open this role that failed since a stream last worked.
     pub(crate) fn failures(&self, role: Role) -> u32 {
         match role {
@@ -253,9 +270,14 @@ impl LoopbackEngine {
         }
     }
 
-    fn follow_opened(&mut self, role: Role) {
-        let device = self.lane_device(role);
-        match role {
+    fn follow_opened(&mut self, stream: StreamId) {
+        let device = self.lane_device(stream.role);
+        match stream.role {
+            Role::Default if self.default.stand_in == Some(stream.generation) => {
+                self.without_device = false;
+                self.interrupted = true;
+                self.notices.push(Notice::StandIn { device });
+            }
             Role::Default => {
                 self.without_device = false;
                 self.default_lost = false;

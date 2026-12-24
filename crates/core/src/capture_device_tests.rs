@@ -35,6 +35,8 @@ enum State {
     Refuses,
     /// It opens, and it fails after some packets.
     Dies,
+    /// It opens, and it loses 300 ms of its first audio after three packets.
+    Stalls,
     /// An attempt to open it never returns.
     Hangs,
 }
@@ -45,6 +47,8 @@ struct Hardware {
     default: Option<&'static str>,
     /// How long the system needs to name the default device.
     slow_default: Duration,
+    /// The attempts to open a device that never return.
+    hanging: usize,
     /// Set to true when the device goes away.
     streams: Vec<(&'static str, Arc<AtomicBool>)>,
 }
@@ -199,13 +203,15 @@ impl DeviceTrait for FakeDevice {
         E: FnMut(cpal::Error) + Send + 'static,
     {
         let gone = Arc::new(AtomicBool::new(false));
-        let mut dies = false;
+        let (mut dies, mut stalls) = (false, false);
         {
             let mut hardware = self.host.hardware.lock().unwrap();
             match hardware.devices.get(self.name) {
                 Some(State::Works) => {}
                 Some(State::Dies) => dies = true,
+                Some(State::Stalls) => stalls = true,
                 Some(State::Hangs) => {
+                    hardware.hanging += 1;
                     drop(hardware);
                     loop {
                         std::thread::sleep(Duration::from_secs(1));
@@ -221,6 +227,7 @@ impl DeviceTrait for FakeDevice {
         std::thread::spawn(move || {
             let mut packet = epoch.elapsed().as_millis() as u64 / 10;
             let fails_at = if dies { packet + 20 } else { u64::MAX };
+            let stalls_at = if stalls { packet + 3 } else { u64::MAX };
             while !stopped.load(Ordering::Relaxed) {
                 let complete = epoch + Duration::from_millis((packet + 1) * 10);
                 std::thread::sleep(complete.saturating_duration_since(Instant::now()));
@@ -242,7 +249,7 @@ impl DeviceTrait for FakeDevice {
                     )
                 };
                 on_data(&data, &info);
-                packet += 1;
+                packet += if packet == stalls_at { 31 } else { 1 };
             }
         });
         Ok(FakeStream { closed })
@@ -318,20 +325,37 @@ fn heard(path: &Path) -> Vec<Heard> {
     packets.map(|packet| decoded(packet[0])).collect()
 }
 
-/// How far each part of the file is from its right place, in packets.
-fn assert_in_place(file: &[Heard], tolerance: i32) {
+/// Where the file has audio that is more than `tolerance` packets from its right place,
+/// and how far.
+fn misplaced(file: &[Heard], tolerance: i32) -> Vec<(usize, i32)> {
     let shift = |(at, heard): (usize, &Heard)| {
         heard.map(|(_, packet)| (at, (at as i32 - packet).rem_euclid(PACKETS)))
     };
     let shifts: Vec<_> = file.iter().enumerate().filter_map(shift).collect();
     let first = shifts.first().expect("the file has audio").1;
-    for (at, shift) in shifts {
-        let wrong = (shift - first + PACKETS / 2).rem_euclid(PACKETS) - PACKETS / 2;
-        assert!(
-            wrong.abs() <= tolerance,
-            "the audio at {at}0 ms is {wrong}0 ms from its place"
-        );
-    }
+    let wrong = |shift: i32| (shift - first + PACKETS / 2).rem_euclid(PACKETS) - PACKETS / 2;
+    let wrong = shifts.into_iter().map(|(at, shift)| (at, wrong(shift)));
+    wrong.filter(|(_, by)| by.abs() > tolerance).collect()
+}
+
+fn assert_in_place(file: &[Heard], tolerance: i32) {
+    let wrong = misplaced(file, tolerance);
+    assert!(wrong.is_empty(), "10 ms each, and how far: {wrong:?}");
+}
+
+/// The numbers of the packets are the time, so they show how far the two sides are from
+/// each other, in packets.
+#[cfg(feature = "streaming")]
+fn assert_in_step(voice: &[Heard], call: &[Heard]) {
+    let shift = |file: &[Heard]| {
+        let first = file.iter().enumerate().find_map(|(at, heard)| {
+            let (_, packet) = heard.as_ref()?;
+            Some(at as i32 - packet)
+        });
+        first.expect("the file has audio")
+    };
+    let apart = (shift(voice) - shift(call) + PACKETS / 2).rem_euclid(PACKETS) - PACKETS / 2;
+    assert!(apart.abs() <= 25, "the sides are {apart}0 ms apart");
 }
 
 /// The devices in the file, in order, with the length of each part in packets.
@@ -355,19 +379,53 @@ fn devices(parts: &[(Option<&'static str>, usize)]) -> Vec<&'static str> {
     devices
 }
 
+fn log(folder: &Path) -> Vec<serde_json::Value> {
+    let log = std::fs::read_to_string(folder.join("logs").join("minutes.log")).unwrap_or_default();
+    let entries = log.lines().map(serde_json::from_str);
+    entries.map(Result::unwrap).collect()
+}
+
+/// The steps in the log that an app reads, in order.
+fn steps(folder: &Path) -> Vec<String> {
+    let entries = log(folder);
+    let steps = entries.iter().filter_map(|entry| entry["step"].as_str());
+    let steps = steps.filter(|step| {
+        ["microphone_", "system_audio_", "recording_part"]
+            .iter()
+            .any(|known| step.starts_with(known))
+    });
+    steps.map(String::from).collect()
+}
+
 /// What `recording_part_lost` says: the side and the seconds.
 fn lost_parts(folder: &Path) -> Vec<(String, f64)> {
-    let log = std::fs::read_to_string(folder.join("logs").join("minutes.log")).unwrap_or_default();
-    let entries = log
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok());
-    let lost = entries.filter(|entry| entry["step"] == "recording_part_lost");
-    lost.map(|entry| {
-        assert!(entry["from"].is_string() && entry["to"].is_string());
-        let side = entry["side"].as_str().unwrap().to_string();
-        (side, entry["seconds"].as_f64().unwrap())
-    })
-    .collect()
+    let mut entries = log(folder);
+    entries.retain(|entry| entry["step"] == "recording_part_lost");
+    let lost = entries.iter().map(|entry| {
+        let time = |key: &str| {
+            let text = entry[key].as_str().unwrap();
+            chrono::DateTime::parse_from_rfc3339(text).unwrap()
+        };
+        let seconds = entry["seconds"].as_f64().unwrap();
+        let between = (time("to") - time("from")).num_milliseconds() as f64 / 1_000.0;
+        assert!((seconds - between).abs() < 0.01, "{entry}");
+        (entry["side"].as_str().unwrap().to_string(), seconds)
+    });
+    lost.collect()
+}
+
+/// The log says for each silent part of `file` how long it is, and nothing else.
+fn assert_true_lines(folder: &Path, side: &str, file: &[Heard]) {
+    let mut lost = lost_parts(folder);
+    lost.retain(|(lost, _)| lost == side);
+    // The last chunk can still be on its way when the recording stops.
+    let mut parts = parts(&file[..file.len() - 15]);
+    parts.retain(|(device, _)| device.is_none());
+    assert_eq!(lost.len(), parts.len(), "{lost:?} {parts:?}");
+    for ((_, seconds), (_, length)) in lost.iter().zip(&parts) {
+        let wrong = seconds - *length as f64 / 100.0;
+        assert!(wrong.abs() < 0.3, "{lost:?} {parts:?}");
+    }
 }
 
 /// Runs `scenario` in a new process, and returns the folder with the recording.
@@ -445,9 +503,16 @@ fn a_recording_in_its_own_process() {
                 host.plug_in(HEADSET, State::Refuses);
                 host.make_default(HEADSET);
             }
-            Some((state @ ("dies" | "hangs"), HEADSET)) => {
-                let dies = state == "dies";
-                host.plug_in(HEADSET, if dies { State::Dies } else { State::Hangs });
+            Some(("dies", HEADSET)) => {
+                host.plug_in(HEADSET, State::Dies);
+                host.make_default(HEADSET);
+            }
+            Some(("hangs", HEADSET)) => {
+                host.plug_in(HEADSET, State::Hangs);
+                host.make_default(HEADSET);
+            }
+            Some(("stalls", HEADSET)) => {
+                host.plug_in(HEADSET, State::Stalls);
                 host.make_default(HEADSET);
             }
             Some(("slow-default", millis)) => {
@@ -468,6 +533,9 @@ fn a_recording_in_its_own_process() {
     assert!(!recorder.is_finished(), "the recording ended by itself");
     stop.store(true, Ordering::Release);
     recorder.join().unwrap().unwrap();
+    // A thread that hangs cannot be stopped. Without a limit, 12 s bring eight of them.
+    let hanging = host.hardware.lock().unwrap().hanging;
+    assert!(hanging <= 5, "{hanging} threads hang");
 }
 
 /// The last chunk of a side can still be on its way when the recording stops.
@@ -481,7 +549,10 @@ fn assert_no_gap(file: &[Heard]) {
 #[cfg(feature = "streaming")]
 fn stems(folder: &Path) -> [Vec<Heard>; 2] {
     let stems = stem_paths_for(&folder.join("test.wav")).unwrap();
-    [heard(&stems.voice), heard(&stems.system)]
+    let [voice, call] = [heard(&stems.voice), heard(&stems.system)];
+    assert_eq!(voice.len(), call.len());
+    assert_in_step(&voice, &call);
+    [voice, call]
 }
 
 /// The headset is the only microphone. The last time it is away until the end.
@@ -498,15 +569,18 @@ fn an_in_person_recording_goes_on_with_no_microphone_at_all() {
     let silent: Vec<_> = parts.iter().filter(|part| part.0.is_none()).collect();
     assert_eq!(silent.len(), 3, "{parts:?}");
     assert!((345..=420).contains(&silent[0].1), "{parts:?}");
-    let lost = lost_parts(folder.path());
-    assert_eq!(lost.len(), 3, "{lost:?}");
-    for ((side, seconds), (_, length)) in lost.iter().zip(silent) {
-        assert_eq!(side, "microphone");
-        assert!(
-            (seconds - *length as f64 / 100.0).abs() < 0.25,
-            "{lost:?} {parts:?}"
-        );
-    }
+    assert_true_lines(folder.path(), "microphone", &file);
+    let round = [
+        "microphone_lost",
+        "microphone_opened",
+        "recording_part_lost",
+    ];
+    let expected = [
+        &round[..],
+        &round,
+        &["microphone_lost", "recording_part_lost"],
+    ];
+    assert_eq!(steps(folder.path()), expected.concat());
 }
 
 /// The default device goes away, then it comes back but cannot be opened, then it works.
@@ -543,7 +617,6 @@ fn the_call_side_of_a_call_has_no_gap_when_the_microphone_goes_away() {
         "call 2000 unplug:Headset 3500 plug:Headset 1500 unplug:Headset 200 plug:Headset 2000",
     );
     let [voice, call] = stems(folder.path());
-    assert_eq!(voice.len(), call.len());
     assert_in_place(&voice, 12);
     assert_in_place(&call, 0);
     assert_no_gap(&call);
@@ -551,9 +624,13 @@ fn the_call_side_of_a_call_has_no_gap_when_the_microphone_goes_away() {
     let silent: Vec<_> = parts.iter().filter(|part| part.0.is_none()).collect();
     assert_eq!(silent.len(), 2, "{parts:?}");
     assert!((335..=420).contains(&silent[0].1), "{parts:?}");
-    let lost = lost_parts(folder.path());
-    assert_eq!(lost.len(), 2, "{lost:?}");
-    assert!(lost.iter().all(|(side, _)| side == "microphone"));
+    assert_true_lines(folder.path(), "microphone", &voice);
+    let round = [
+        "microphone_lost",
+        "microphone_opened",
+        "recording_part_lost",
+    ];
+    assert_eq!(steps(folder.path()), [round, round].concat());
 }
 
 #[cfg(feature = "streaming")]
@@ -561,13 +638,16 @@ fn the_call_side_of_a_call_has_no_gap_when_the_microphone_goes_away() {
 fn the_microphone_of_a_call_has_no_gap_when_the_call_side_goes_away() {
     let folder = record("call 2000 unplug:Call 3000 plug:Call 3000");
     let [voice, call] = stems(folder.path());
-    assert_eq!(voice.len(), call.len());
     assert_in_place(&voice, 0);
     assert_in_place(&call, 12);
     assert_no_gap(&voice);
-    let lost = lost_parts(folder.path());
-    assert_eq!(lost.len(), 1, "{lost:?}");
-    assert_eq!(lost[0].0, "call");
+    assert_true_lines(folder.path(), "call", &call);
+    let expected = [
+        "system_audio_interrupted",
+        "system_audio_route_changed",
+        "recording_part_lost",
+    ];
+    assert_eq!(steps(folder.path()), expected);
 }
 
 /// A headset takes both sides with it when it is the output as well.
@@ -578,14 +658,49 @@ fn a_call_goes_on_when_both_sides_go_away_at_once() {
         "call 2000 unplug:Headset unplug:Call 3500 plug:Headset plug:Call 2500 unplug:Headset unplug:Call 1500",
     );
     let [voice, call] = stems(folder.path());
-    assert_eq!(voice.len(), call.len());
     assert!((930..=970).contains(&voice.len()), "{}", voice.len());
     assert_in_place(&voice, 12);
     assert_in_place(&call, 12);
-    let mut lost = lost_parts(folder.path());
-    lost.sort_by(|a, b| a.0.cmp(&b.0));
-    let sides: Vec<_> = lost.iter().map(|(side, _)| side.as_str()).collect();
-    assert_eq!(sides, ["call", "call", "microphone", "microphone"]);
+    assert_true_lines(folder.path(), "microphone", &voice);
+    assert_true_lines(folder.path(), "call", &call);
+    assert_eq!(lost_parts(folder.path()).len(), 4);
+}
+
+/// A headset can lose audio while it switches its microphone on. What follows must not
+/// be early for that reason.
+const STALLS: &str = "1500 unplug:Headset 730 stalls:Headset 1500 unplug:Headset 760 stalls:Headset 1500 unplug:Headset 790 stalls:Headset 1500";
+
+#[test]
+fn a_stall_in_the_first_audio_does_not_move_the_microphone_in_person() {
+    let folder = record(&format!("in-person {STALLS}"));
+    assert_in_place(&heard(&folder.path().join("test.wav")), 5);
+}
+
+#[cfg(feature = "streaming")]
+#[test]
+fn a_stall_in_the_first_audio_does_not_move_the_microphone_in_a_call() {
+    let folder = record(&format!("call {STALLS}"));
+    let [voice, call] = stems(folder.path());
+    assert_no_gap(&call);
+    // The 40 ms before each stall are in one chunk with the audio after it.
+    let wrong = misplaced(&voice, 12);
+    assert!(wrong.len() <= 12, "10 ms each, and how far: {wrong:?}");
+}
+
+/// Nothing else can stand in, so all attempts go to the device that hangs.
+#[test]
+fn a_microphone_that_hangs_does_not_collect_threads_in_person() {
+    let folder = record("in-person 1000 unplug:Headset hangs:Headset 11000");
+    let file = heard(&folder.path().join("test.wav"));
+    assert!((1_170..=1_240).contains(&file.len()), "{}", file.len());
+}
+
+#[cfg(feature = "streaming")]
+#[test]
+fn a_microphone_that_hangs_does_not_collect_threads_in_a_call() {
+    let folder = record("call 1000 unplug:Headset hangs:Headset 11000");
+    let [_, call] = stems(folder.path());
+    assert_no_gap(&call);
 }
 
 #[cfg(feature = "streaming")]
@@ -609,14 +724,12 @@ fn assert_desk_stands_in(voice: &[Heard]) {
 }
 
 #[test]
-#[ignore = "the shared recovery forgets the failures of a microphone that dies"]
 fn another_microphone_stands_in_for_one_that_opens_and_dies_in_person() {
     let folder = record("in-person plug:Desk 1500 unplug:Headset dies:Headset 11000");
     assert_desk_stands_in(&heard(&folder.path().join("test.wav")));
 }
 
 #[test]
-#[ignore = "the shared recovery waits ten seconds for a microphone that hangs"]
 fn another_microphone_stands_in_for_one_that_hangs_in_person() {
     let folder = record("in-person plug:Desk 1500 unplug:Headset hangs:Headset 11000");
     assert_desk_stands_in(&heard(&folder.path().join("test.wav")));
@@ -633,7 +746,6 @@ fn another_microphone_stands_in_for_one_that_opens_and_dies_in_a_call() {
 
 #[cfg(feature = "streaming")]
 #[test]
-#[ignore = "the shared recovery waits ten seconds for a microphone that hangs"]
 fn another_microphone_stands_in_for_one_that_hangs_in_a_call() {
     let folder = record("call plug:Desk 1500 unplug:Headset hangs:Headset 11000");
     let [voice, call] = stems(folder.path());

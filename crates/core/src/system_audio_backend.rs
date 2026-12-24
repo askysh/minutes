@@ -267,6 +267,12 @@ pub(crate) trait SystemAudioStreamHandle: Send {
     fn packets(&self) -> Option<u64> {
         None
     }
+    /// The time of the first sample, for a source that is placed by the clock. It
+    /// moves when the computer slept.
+    #[cfg(feature = "streaming")]
+    fn origin(&self) -> Option<std::time::Instant> {
+        None
+    }
 }
 
 pub struct StreamHandle {
@@ -291,6 +297,11 @@ impl StreamHandle {
     #[cfg(feature = "streaming")]
     pub(crate) fn packets(&self) -> Option<u64> {
         self.inner.packets()
+    }
+
+    #[cfg(feature = "streaming")]
+    pub(crate) fn origin(&self) -> Option<std::time::Instant> {
+        self.inner.origin()
     }
 }
 
@@ -413,6 +424,10 @@ impl SystemAudioStreamHandle for crate::wasapi_loopback::LoopbackCapture {
 
     fn route(&self) -> RouteDescription {
         wasapi_loopback_route(self.device().as_deref())
+    }
+
+    fn origin(&self) -> Option<std::time::Instant> {
+        Some(self.origin())
     }
 }
 

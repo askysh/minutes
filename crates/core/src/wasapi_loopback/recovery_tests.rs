@@ -180,3 +180,15 @@ fn a_lost_role_can_start_over_with_a_fresh_budget() {
     );
     assert!(recovery.opened(3, after(lost, 10_002)));
 }
+
+#[test]
+fn an_output_stands_in_soon_for_one_that_hangs() {
+    let (mut recovery, start) = running();
+    recovery.stream_failed(1, start);
+    let stands_in = (0..60_000).step_by(20).find(|millis| {
+        let step = recovery.poll(after(start, *millis));
+        matches!(step, Some(Step::Open(_))) && recovery.failures() >= PATIENCE
+    });
+    let waited = stands_in.expect("no stand-in");
+    assert!(waited <= 3_000, "{waited} ms");
+}

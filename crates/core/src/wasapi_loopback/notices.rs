@@ -3,12 +3,13 @@
 use super::engine::Notice;
 use crate::microphone_recovery::{log_lost_part, Side};
 use chrono::{DateTime, Local};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 /// Reports the notices of one capture, and the parts that have no call side.
 #[derive(Default)]
 pub(super) struct Reporter {
     lost_since: Cell<Option<DateTime<Local>>>,
+    stand_in: RefCell<Option<String>>,
 }
 
 impl Reporter {
@@ -18,6 +19,10 @@ impl Reporter {
                 let since = self.lost_since.get().unwrap_or_else(Local::now);
                 self.lost_since.set(Some(since));
             }
+            // The call may play on the default device, so its part is still lost.
+            Notice::StandIn { device } => {
+                self.stand_in.replace(Some(device.clone()));
+            }
             Notice::Following { .. } => self.end_lost_part(),
             _ => {}
         }
@@ -25,8 +30,9 @@ impl Reporter {
     }
 
     fn end_lost_part(&self) {
+        let stand_in = self.stand_in.take();
         if let Some(from) = self.lost_since.take() {
-            log_lost_part(Side::Call, from);
+            log_lost_part(Side::Call, from, Local::now(), stand_in.as_deref());
         }
     }
 }
@@ -51,6 +57,11 @@ fn say(notice: &Notice) {
             "info",
             "system_audio_route_changed",
             format!("System audio capture now follows \"{device}\"."),
+        ),
+        Notice::StandIn { device } => (
+            "warn",
+            "system_audio_stand_in",
+            format!("The default output device cannot be recorded, so system audio capture records \"{device}\" for now. The call side can be missing. Minutes keeps trying."),
         ),
         Notice::AlsoFollowing { device } => (
             "info",

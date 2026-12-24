@@ -254,6 +254,7 @@ mod wasapi_loopback;
 pub mod watch;
 
 // Streaming audio API (for Prompter and other real-time consumers)
+mod background_open;
 #[cfg(feature = "streaming")]
 mod microphone_clock;
 mod microphone_recovery;
