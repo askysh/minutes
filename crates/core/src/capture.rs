@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::background_open::BackgroundOpen;
 #[cfg(feature = "streaming")]
 use crate::microphone_clock::CHUNK_AGE;
 use crate::microphone_recovery::{
@@ -174,18 +175,46 @@ impl RecordingSafetyGuard {
 
     /// Check all safety tiers. Call this every ~100ms from the capture loop.
     pub fn check(&mut self, current_audio_level: u32, call_app_active: bool) -> SafetyAction {
-        // Tier 4: Disk space guard (checked first, most urgent)
-        if let Some(action) = self.check_disk_space() {
-            return action;
-        }
+        self.check_at(current_audio_level, call_app_active, Instant::now())
+    }
 
+    fn check_at(
+        &mut self,
+        current_audio_level: u32,
+        call_app_active: bool,
+        now: Instant,
+    ) -> SafetyAction {
+        // Tier 4: Disk space guard (checked first, most urgent)
         // Tier 3: Hard time cap
-        if let Some(action) = self.check_time_cap() {
+        let action = self.check_time_and_disk_at(now);
+        if !matches!(action, SafetyAction::None) {
             return action;
         }
 
         // Tier 1+2: Silence detection (nudge + auto-stop)
-        self.check_silence(current_audio_level, call_app_active)
+        self.check_silence_at(current_audio_level, call_app_active, now)
+    }
+
+    /// Whether `check` can soon ask if a call app is active. Only a silent recording of
+    /// a call does that, when it is near a nudge or the auto-stop.
+    fn needs_call_app(&self, now: Instant) -> bool {
+        /// The answer must be there in time.
+        const EARLY_SECS: u64 = 20;
+        let Some(silent) = self.silence_start else {
+            return false;
+        };
+        if self.intent != Some(RecordingIntent::Call) {
+            return false;
+        }
+        let reminder = self.silence_reminder_secs;
+        let next = [
+            (reminder > 0).then(|| nudge_threshold_secs(reminder, self.nudge_count)),
+            // `check_silence_at` waits two times as long without a call app.
+            (self.silence_auto_stop_secs > 0).then_some(self.silence_auto_stop_secs * 2),
+        ];
+        let silent_secs = now.saturating_duration_since(silent).as_secs();
+        let mut next = next.into_iter().flatten();
+        next.any(|at| silent_secs + EARLY_SECS >= at)
     }
 
     /// Check only time cap and disk space (native call capture and live transcript).
@@ -204,10 +233,6 @@ impl RecordingSafetyGuard {
             return action;
         }
         SafetyAction::None
-    }
-
-    fn check_disk_space(&mut self) -> Option<SafetyAction> {
-        self.check_disk_space_at(Instant::now())
     }
 
     fn check_disk_space_at(&mut self, now: Instant) -> Option<SafetyAction> {
@@ -245,10 +270,6 @@ impl RecordingSafetyGuard {
         }
     }
 
-    fn check_time_cap(&mut self) -> Option<SafetyAction> {
-        self.check_time_cap_elapsed(self.recording_start.elapsed().as_secs())
-    }
-
     fn check_time_cap_elapsed(&mut self, elapsed: u64) -> Option<SafetyAction> {
         if self.max_duration_secs == 0 {
             return None;
@@ -279,7 +300,12 @@ impl RecordingSafetyGuard {
         None
     }
 
-    fn check_silence(&mut self, current_audio_level: u32, call_app_active: bool) -> SafetyAction {
+    fn check_silence_at(
+        &mut self,
+        current_audio_level: u32,
+        call_app_active: bool,
+        now: Instant,
+    ) -> SafetyAction {
         if self.silence_reminder_secs == 0 && self.silence_auto_stop_secs == 0 {
             return SafetyAction::None;
         }
@@ -296,8 +322,8 @@ impl RecordingSafetyGuard {
         }
 
         // Audio is silent
-        let start = self.silence_start.get_or_insert_with(Instant::now);
-        let silent_secs = start.elapsed().as_secs();
+        let start = *self.silence_start.get_or_insert(now);
+        let silent_secs = now.saturating_duration_since(start).as_secs();
 
         // Suppress silence actions for active calls (user is likely muted/listening)
         let is_active_call = self.intent == Some(RecordingIntent::Call) && call_app_active;
@@ -314,7 +340,7 @@ impl RecordingSafetyGuard {
             if silent_secs >= effective_limit {
                 // Grace period: check if audio just resumed
                 if let Some(grace) = self.grace_start {
-                    if grace.elapsed().as_secs() >= GRACE_PERIOD_SECS {
+                    if now.saturating_duration_since(grace).as_secs() >= GRACE_PERIOD_SECS {
                         // Grace period expired, still silent: stop
                         let minutes = silent_secs / 60;
                         return SafetyAction::Stop(
@@ -329,7 +355,7 @@ impl RecordingSafetyGuard {
                     return SafetyAction::None;
                 }
                 // Enter grace period
-                self.grace_start = Some(Instant::now());
+                self.grace_start = Some(now);
                 let minutes = silent_secs / 60;
                 return SafetyAction::Warning(format!(
                     "No audio for {} minutes. Auto-stopping in 1 minute unless audio resumes.",
@@ -365,6 +391,56 @@ impl RecordingSafetyGuard {
     /// Whether silence was detected long enough to trigger a device reconnect check.
     pub fn silence_duration_secs(&self) -> Option<u64> {
         self.silence_start.map(|start| start.elapsed().as_secs())
+    }
+}
+
+/// Knows whether a call app is active, for the guard of a recording. To find out starts a
+/// process, so this asks only when the answer matters, and the recording does not wait.
+struct CallAppWatch {
+    asking: BackgroundOpen<bool>,
+    active: Option<bool>,
+}
+
+impl CallAppWatch {
+    const PAUSE: std::time::Duration = std::time::Duration::from_secs(15);
+
+    fn new() -> Self {
+        Self {
+            asking: BackgroundOpen::new(),
+            active: None,
+        }
+    }
+
+    fn is_active(&mut self, guard: &RecordingSafetyGuard, config: &Config) -> bool {
+        self.is_active_at(guard, Instant::now(), || {
+            let detection = config.call_detection.clone();
+            move || detect_call_app_from_processes(&running_process_names(), &detection).is_some()
+        })
+    }
+
+    /// `question` gives the call that finds it out on another thread.
+    fn is_active_at<F>(
+        &mut self,
+        guard: &RecordingSafetyGuard,
+        now: Instant,
+        question: impl FnOnce() -> F,
+    ) -> bool
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        let needed = guard.needs_call_app(now);
+        let answer = self.asking.poll(now, needed.then_some(Self::PAUSE), |_| {
+            let question = question();
+            move || Ok(question())
+        });
+        if let Some(Ok(active)) = answer {
+            self.active = Some(active);
+        }
+        if !needed {
+            self.active = None;
+        }
+        // The guard does nothing while a call goes on, so that is right until the answer.
+        self.active.unwrap_or(true)
     }
 }
 
@@ -2568,7 +2644,7 @@ struct Quiet {
     /// When the last packet came.
     since: Instant,
     /// The question goes to the audio system, and that can hang.
-    asking: crate::background_open::BackgroundOpen<bool>,
+    asking: BackgroundOpen<bool>,
     nothing_plays: bool,
 }
 
@@ -2578,7 +2654,7 @@ impl Quiet {
         Self {
             packets: 0,
             since: Instant::now(),
-            asking: crate::background_open::BackgroundOpen::new(),
+            asking: BackgroundOpen::new(),
             nothing_plays: false,
         }
     }
@@ -2857,6 +2933,7 @@ fn record_to_wav_dual_source(
     if let Some(intent) = preflight_intent {
         safety_guard = safety_guard.with_intent(intent);
     }
+    let mut call_app = CallAppWatch::new();
 
     let call_microphones = CallMicrophones {
         microphones: Microphones {
@@ -2898,7 +2975,7 @@ fn record_to_wav_dual_source(
         // another process are picked up by this recording loop.
         crate::streaming::refresh_mic_mute_from_sentinel();
 
-        let call_app_active = detect_active_call_app(config).is_some();
+        let call_app_active = call_app.is_active(&safety_guard, config);
         match safety_guard.check(audio_level(), call_app_active) {
             SafetyAction::None => {}
             SafetyAction::Nudge(msg) => {
@@ -3302,6 +3379,7 @@ pub fn record_to_wav_with_lifecycle(
     if let Some(intent) = preflight_intent {
         safety_guard = safety_guard.with_intent(intent);
     }
+    let mut call_app = CallAppWatch::new();
     let mut peak_level = 0;
 
     // Wait for stop signal (Ctrl+C sets stop_flag, `minutes stop` writes sentinel)
@@ -3331,7 +3409,7 @@ pub fn record_to_wav_with_lifecycle(
         }
 
         // Safety guard check (silence, time cap, disk space)
-        let call_app_active = detect_active_call_app(config).is_some();
+        let call_app_active = call_app.is_active(&safety_guard, config);
         let current_level = audio_level();
         peak_level = peak_level.max(current_level);
         match safety_guard.check(current_level, call_app_active) {
@@ -6584,6 +6662,100 @@ mod tests {
         let mut guard = RecordingSafetyGuard::new(&config, Path::new("/tmp/test.wav"))
             .with_intent(RecordingIntent::Call);
         assert!(matches!(guard.check(0, true), SafetyAction::None));
+    }
+
+    /// Each step is one pass of a recording loop. Returns the passes with an action, the
+    /// questions for a call app, and how long the last pass was.
+    fn guard_a_call(
+        seconds: u64,
+        level: impl Fn(u64) -> u32,
+        call_app: impl Fn(u64) -> bool,
+    ) -> (Vec<(u64, SafetyAction)>, Vec<u64>) {
+        let config = crate::config::RecordingConfig {
+            min_disk_space_mb: 0,
+            max_duration_secs: 0,
+            ..Default::default()
+        };
+        let mut guard = RecordingSafetyGuard::new(&config, Path::new("test.wav"))
+            .with_intent(RecordingIntent::Call);
+        let mut watch = CallAppWatch::new();
+        let start = Instant::now();
+        let (mut actions, mut questions) = (Vec::new(), Vec::new());
+        for pass in 0..seconds * 10 {
+            let (second, now) = (
+                pass / 10,
+                start + std::time::Duration::from_millis(pass * 100),
+            );
+            let active = watch.is_active_at(&guard, now, || {
+                questions.push(second);
+                let active = call_app(second);
+                move || active
+            });
+            while watch.asking.is_busy() {
+                std::thread::yield_now();
+            }
+            match guard.check_at(level(pass), active, now) {
+                SafetyAction::None => {}
+                action => actions.push((second, action)),
+            }
+        }
+        (actions, questions)
+    }
+
+    /// It started a process 10 to 20 times per second before.
+    #[test]
+    fn a_call_with_sound_never_asks_for_the_call_app() {
+        // Somebody speaks for a minute, and then nobody does for four.
+        let level = |pass: u64| if pass % 3_000 < 600 { 50 } else { 0 };
+        let (actions, questions) = guard_a_call(3_600, level, |_| panic!("asked"));
+        assert_eq!((actions.len(), questions.len()), (0, 0));
+        // An in-person recording never needs it, also when it is silent.
+        let mut guard = RecordingSafetyGuard::new(&Default::default(), Path::new("test.wav"));
+        let start = Instant::now();
+        guard.check_at(0, false, start);
+        assert!(!guard.needs_call_app(start + std::time::Duration::from_secs(9_000)));
+    }
+
+    #[test]
+    fn a_silent_call_is_left_alone_until_the_call_app_is_gone() {
+        let (actions, questions) = guard_a_call(7_200, |_| 0, |second| second < 5_000);
+        // The nudges and the auto-stop come as before, at most 15 seconds late.
+        let times: Vec<u64> = actions.iter().map(|(second, _)| *second).collect();
+        assert!((5_000..=5_016).contains(&times[0]), "{times:?}");
+        assert!(matches!(actions[0].1, SafetyAction::Warning(_)));
+        let stop = actions
+            .iter()
+            .find(|(_, action)| matches!(action, SafetyAction::Stop(..)));
+        assert_eq!(stop.unwrap().0, times[0] + GRACE_PERIOD_SECS);
+        assert!(questions[0] >= 280, "the answer matters after five minutes");
+        assert!(questions.windows(2).all(|pair| pair[1] - pair[0] >= 15));
+    }
+
+    #[test]
+    fn the_recording_does_not_wait_for_the_process_list() {
+        let mut guard = RecordingSafetyGuard::new(&Default::default(), Path::new("test.wav"))
+            .with_intent(RecordingIntent::Call);
+        let mut watch = CallAppWatch::new();
+        let start = Instant::now();
+        guard.check_at(0, false, start);
+        let hangs = || {
+            || -> bool {
+                loop {
+                    std::thread::park();
+                }
+            }
+        };
+        let mut asked = 0;
+        for second in 290..1_000 {
+            let now = start + std::time::Duration::from_secs(second);
+            let active = watch.is_active_at(&guard, now, || {
+                asked += 1;
+                hangs()
+            });
+            assert!(active, "no answer is no reason to stop a call");
+        }
+        assert!(start.elapsed().as_secs() < 5);
+        assert!((1..=20).contains(&asked), "{asked} threads");
     }
 
     #[test]
