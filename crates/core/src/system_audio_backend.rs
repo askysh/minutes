@@ -239,6 +239,15 @@ fn capture_config_error(message: impl Into<String>) -> CaptureError {
 pub trait SystemAudioBackend {
     fn probe(&self, secs: u32) -> Result<ProbeResult, CaptureError>;
     fn start(&mut self, sink: AudioSink) -> Result<StreamHandle, CaptureError>;
+    /// Start with `origin` as the time of the first sample. A backend that counts
+    /// samples cannot do that, and starts at its own first sample.
+    fn start_at(
+        &mut self,
+        sink: AudioSink,
+        _origin: std::time::Instant,
+    ) -> Result<StreamHandle, CaptureError> {
+        self.start(sink)
+    }
     fn current_route(&self) -> RouteDescription;
     fn permission_status(&self) -> Option<PermissionStatus>;
 }
@@ -338,14 +347,25 @@ impl Default for WasapiLoopbackSystemAudioBackend {
 impl SystemAudioBackend for WasapiLoopbackSystemAudioBackend {
     fn probe(&self, secs: u32) -> Result<ProbeResult, CaptureError> {
         let (sink, chunks) = crossbeam_channel::bounded(64);
-        let capture =
-            crate::wasapi_loopback::start(sink, crate::wasapi_loopback::MissingDevice::Refuse)?;
+        let capture = crate::wasapi_loopback::start(
+            sink,
+            std::time::Instant::now(),
+            crate::wasapi_loopback::MissingDevice::Refuse,
+        )?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(u64::from(secs));
         let observed_signal = observe_chunks(&chunks, deadline);
         Ok(loopback_probe_result(observed_signal, capture.is_lost()))
     }
 
     fn start(&mut self, sink: AudioSink) -> Result<StreamHandle, CaptureError> {
+        self.start_at(sink, std::time::Instant::now())
+    }
+
+    fn start_at(
+        &mut self,
+        sink: AudioSink,
+        origin: std::time::Instant,
+    ) -> Result<StreamHandle, CaptureError> {
         // A headset can take the microphone and the last output with it. The
         // recording restarts then, and must go on until an output returns.
         let missing = if self.has_started {
@@ -353,7 +373,7 @@ impl SystemAudioBackend for WasapiLoopbackSystemAudioBackend {
         } else {
             crate::wasapi_loopback::MissingDevice::Refuse
         };
-        let capture = crate::wasapi_loopback::start(sink, missing)?;
+        let capture = crate::wasapi_loopback::start(sink, origin, missing)?;
         self.has_started = true;
         self.device = capture.device();
         Ok(StreamHandle::new(capture))

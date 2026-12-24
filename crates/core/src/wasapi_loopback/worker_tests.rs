@@ -91,7 +91,7 @@ fn start_both(
         opened: opened_tx.clone(),
         closed: closed_tx.clone(),
     };
-    let capture = LoopbackCapture::start(source, sink, missing, move |notice| {
+    let capture = LoopbackCapture::start(source, sink, Instant::now(), missing, move |notice| {
         heard.lock().unwrap().push(notice.clone());
     });
     Fixture {

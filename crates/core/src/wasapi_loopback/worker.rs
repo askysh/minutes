@@ -61,16 +61,16 @@ struct Shared {
 }
 
 impl LoopbackCapture {
-    /// Returns when the first stream is open, or when it is clear that none will be.
+    /// The first chunk begins at `origin`, and the time to open the device becomes
+    /// silence. Returns when the first stream is open, or when none will be.
     pub(crate) fn start<S: LoopbackSource>(
         source: impl Fn(Role) -> S,
         sink: AudioSink,
+        origin: Instant,
         missing: MissingDevice,
         report: impl Fn(&Notice) + Send + 'static,
     ) -> Result<Self, OpenError> {
-        // The time of this call is the start of the timeline. The microphone runs
-        // already, so the time to open the device must become silence.
-        let engine = LoopbackEngine::new(Instant::now(), sink);
+        let engine = LoopbackEngine::new(origin, sink);
         let (events_tx, events) = unbounded();
         let (started, startup) = bounded(1);
         let shared = Arc::new(Shared::default());

@@ -19,13 +19,15 @@ use std::time::{Duration, Instant};
 /// How often a quiet stream is compared with the format of its device.
 const FORMAT_CHECK: Duration = Duration::from_secs(2);
 
-/// Start to capture what Windows plays, and send it to `sink` as call chunks.
+/// Start to capture what Windows plays, and send it to `sink` as call chunks. The
+/// first chunk begins at `origin`.
 pub(crate) fn start(
     sink: AudioSink,
+    origin: Instant,
     missing: MissingDevice,
 ) -> Result<LoopbackCapture, CaptureError> {
     let source = |role| WasapiSource { role };
-    LoopbackCapture::start(source, sink, missing, report).map_err(|error| match error {
+    LoopbackCapture::start(source, sink, origin, missing, report).map_err(|error| match error {
         OpenError::NoOutputDevice => CaptureError::DeviceNotFound,
         OpenError::Failed(reason) => CaptureError::Io(std::io::Error::other(format!(
             "could not capture system audio from the default output device: {reason}"

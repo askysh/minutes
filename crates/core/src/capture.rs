@@ -1786,6 +1786,49 @@ impl DualSourceSlots {
     }
 }
 
+/// How long to wait for a microphone. A Bluetooth headset needs about a second.
+#[cfg(feature = "streaming")]
+const MICROPHONE_START_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Start the call side of a recording whose microphone just started.
+///
+/// The voice stem begins with the first sample that the microphone delivers. WASAPI
+/// loopback places audio by the clock, so it must begin at that same moment. The
+/// other backends count samples and start as they always did.
+#[cfg(feature = "streaming")]
+fn start_system_audio(
+    backend: &mut dyn crate::system_audio_backend::SystemAudioBackend,
+    kind: crate::system_audio_backend::CaptureBackendKind,
+    sink: Sender<AudioChunk>,
+    voice: &AudioStream,
+) -> Result<crate::system_audio_backend::StreamHandle, CaptureError> {
+    if kind != crate::system_audio_backend::CaptureBackendKind::WasapiLoopback {
+        return backend.start(sink);
+    }
+    backend.start_at(
+        sink,
+        first_sample_time(&voice.receiver, MICROPHONE_START_LIMIT),
+    )
+}
+
+/// When the first sample in `voice` was captured. Waits for it up to `limit`, and
+/// leaves it in the channel.
+#[cfg(feature = "streaming")]
+fn first_sample_time(voice: &Receiver<AudioChunk>, limit: std::time::Duration) -> Instant {
+    // The chunk arrives when its last sample is there, plus one device packet.
+    const FIRST_CHUNK_AGE: std::time::Duration = std::time::Duration::from_millis(110);
+
+    let waiting = Instant::now();
+    while voice.is_empty() {
+        if waiting.elapsed() >= limit {
+            return Instant::now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let now = Instant::now();
+    now.checked_sub(FIRST_CHUNK_AGE).unwrap_or(now)
+}
+
 #[cfg(feature = "streaming")]
 fn record_to_wav_dual_source(
     output_path: &Path,
@@ -1831,7 +1874,12 @@ fn record_to_wav_dual_source(
         config,
         plan.call_override.clone(),
     )?;
-    let mut system_stream = Some(system_backend.start(system_tx)?);
+    let mut system_stream = Some(start_system_audio(
+        system_backend.as_mut(),
+        plan.call_capture_backend,
+        system_tx,
+        voice_stream.as_ref().expect("voice stream"),
+    )?);
     let system_device_name = system_stream
         .as_ref()
         .and_then(|stream| stream.route().device_name)
@@ -1938,10 +1986,17 @@ fn record_to_wav_dual_source(
                 crate::streaming::is_mic_muted,
             );
 
-            match (
-                AudioStream::start(plan.voice_override.as_deref()),
-                system_backend.start(system_tx),
-            ) {
+            let restarted_voice = AudioStream::start(plan.voice_override.as_deref());
+            let restarted_system = match &restarted_voice {
+                Ok(voice) => start_system_audio(
+                    system_backend.as_mut(),
+                    plan.call_capture_backend,
+                    system_tx,
+                    voice,
+                ),
+                Err(_) => system_backend.start(system_tx),
+            };
+            match (restarted_voice, restarted_system) {
                 (Ok(new_voice), Ok(new_system)) => {
                     let new_system_name = new_system
                         .route()
@@ -4866,6 +4921,39 @@ mod tests {
     #[test]
     fn dual_source_restart_twice_does_not_pad_the_middle_of_either_stem() {
         assert_dual_source_restart_preserves_stems(&[400, 50, 25]);
+    }
+
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn the_recording_starts_with_the_first_microphone_sample_and_not_before() {
+        use std::time::Duration;
+
+        // A Bluetooth headset needs about a second to switch its microphone on.
+        let (sender, receiver) = crossbeam_channel::bounded(64);
+        let microphone = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let chunk = AudioChunk {
+                samples: vec![0.0; DUAL_SOURCE_SLOT_SAMPLES],
+                rms: 0.0,
+                timestamp: Instant::now(),
+                index: 0,
+                source: crate::streaming::SourceRole::Voice,
+            };
+            sender.send(chunk).unwrap();
+            Instant::now() - Duration::from_millis(100)
+        });
+        let start = first_sample_time(&receiver, Duration::from_secs(5));
+        let expected = microphone.join().unwrap();
+        let error = start.max(expected) - start.min(expected);
+        assert!(error < Duration::from_millis(60), "{error:?}");
+        assert_eq!(receiver.len(), 1, "the mixer still gets the chunk");
+
+        // A microphone that never delivers must not hold up the other side.
+        let (_silent, receiver) = crossbeam_channel::bounded(64);
+        let waiting = Instant::now();
+        let start = first_sample_time(&receiver, Duration::from_millis(100));
+        assert!(start >= waiting + Duration::from_millis(100));
+        assert!(waiting.elapsed() < Duration::from_secs(2));
     }
 
     /// A Bluetooth output sends nothing while nobody speaks, and then it is
