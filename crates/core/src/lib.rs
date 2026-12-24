@@ -247,6 +247,10 @@ pub mod vocabulary;
 pub mod voice;
 #[cfg(feature = "voice-live")]
 pub mod voice_live;
+/// Windows call capture without a virtual cable. Only `device` in it needs
+/// Windows, so the tests of the rest run on every platform.
+#[cfg(all(feature = "streaming", any(target_os = "windows", test)))]
+mod wasapi_loopback;
 pub mod watch;
 
 // Streaming audio API (for Prompter and other real-time consumers)

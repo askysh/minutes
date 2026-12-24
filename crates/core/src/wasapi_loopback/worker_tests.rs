@@ -1,0 +1,227 @@
+use super::*;
+use crate::streaming::AudioChunk;
+use crossbeam_channel::{bounded, unbounded, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// What the fake Windows does with each request to open a stream.
+#[derive(Clone)]
+enum Answer {
+    Device(&'static str),
+    NoDevice,
+    Error,
+    Hang,
+}
+
+struct FakeSource {
+    answers: Vec<Answer>,
+    opened: Sender<(StreamId, Sender<LoopbackEvent>)>,
+    closed: Sender<StreamId>,
+}
+
+/// Reports its name when it is dropped.
+struct FakeStream {
+    stream: StreamId,
+    closed: Sender<StreamId>,
+}
+
+impl Drop for FakeStream {
+    fn drop(&mut self) {
+        let _ = self.closed.send(self.stream);
+    }
+}
+
+impl LoopbackSource for FakeSource {
+    type Stream = FakeStream;
+
+    fn open(
+        &mut self,
+        stream: StreamId,
+        events: Sender<LoopbackEvent>,
+    ) -> Result<(FakeStream, String), OpenError> {
+        let index = (stream.generation as usize - 1).min(self.answers.len() - 1);
+        match self.answers[index].clone() {
+            Answer::Device(name) => {
+                self.opened.send((stream, events)).unwrap();
+                let closed = self.closed.clone();
+                Ok((FakeStream { stream, closed }, name.into()))
+            }
+            Answer::NoDevice => Err(OpenError::NoOutputDevice),
+            Answer::Error => Err(OpenError::Failed("refused".into())),
+            Answer::Hang => loop {
+                std::thread::sleep(PATIENCE);
+            },
+        }
+    }
+
+    fn is_current(&mut self, _stream: &mut FakeStream) -> bool {
+        true
+    }
+}
+
+struct Fixture {
+    capture: Result<LoopbackCapture, OpenError>,
+    chunks: Receiver<AudioChunk>,
+    opened: Receiver<(StreamId, Sender<LoopbackEvent>)>,
+    closed: Receiver<StreamId>,
+    notices: Arc<Mutex<Vec<Notice>>>,
+}
+
+fn start(answers: Vec<Answer>, missing: MissingDevice) -> Fixture {
+    start_both(answers, vec![Answer::NoDevice], missing)
+}
+
+fn start_both(
+    answers: Vec<Answer>,
+    communications: Vec<Answer>,
+    missing: MissingDevice,
+) -> Fixture {
+    let (sink, chunks) = bounded(64);
+    let (opened_tx, opened) = unbounded();
+    let (closed_tx, closed) = unbounded();
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&notices);
+    let source = |role| FakeSource {
+        answers: match role {
+            Role::Default => answers.clone(),
+            Role::Communications => communications.clone(),
+        },
+        opened: opened_tx.clone(),
+        closed: closed_tx.clone(),
+    };
+    let capture = LoopbackCapture::start(source, sink, missing, move |notice| {
+        heard.lock().unwrap().push(notice.clone());
+    });
+    Fixture {
+        capture,
+        chunks,
+        opened,
+        closed,
+        notices,
+    }
+}
+
+fn default(generation: u64) -> StreamId {
+    let role = Role::Default;
+    StreamId { role, generation }
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn an_idle_device_gives_silent_chunks_until_the_capture_is_dropped() {
+    let fixture = start(vec![Answer::Device("Speakers")], MissingDevice::Refuse);
+    let capture = fixture.capture.unwrap();
+    assert_eq!(capture.device().as_deref(), Some("Speakers"));
+    for index in 0..3 {
+        let chunk = fixture.chunks.recv_timeout(PATIENCE).unwrap();
+        assert_eq!((chunk.index, chunk.rms), (index, 0.0));
+    }
+    assert!(!capture.is_lost());
+    drop(capture);
+    assert_eq!(fixture.closed.recv_timeout(PATIENCE), Ok(default(1)));
+    // The mixer drains the retired channel. Nothing may arrive after that.
+    while fixture.chunks.try_recv().is_ok() {}
+    assert!(fixture.chunks.recv_timeout(PATIENCE).is_err());
+}
+
+#[test]
+fn a_failed_stream_is_replaced_and_the_device_name_follows() {
+    let answers = vec![Answer::Device("Speakers"), Answer::Device("Headphones")];
+    let fixture = start(answers, MissingDevice::Refuse);
+    let capture = fixture.capture.unwrap();
+    let (stream, events) = fixture.opened.recv_timeout(PATIENCE).unwrap();
+    for _ in 0..2 {
+        let reason = "changed".into();
+        events
+            .send(LoopbackEvent::StreamFailed { stream, reason })
+            .unwrap();
+    }
+    wait_until("the new device", || {
+        capture.device().as_deref() == Some("Headphones")
+    });
+    assert_eq!(fixture.closed.recv_timeout(PATIENCE), Ok(default(1)));
+    assert_eq!(fixture.opened.recv_timeout(PATIENCE).unwrap().0, default(2));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(fixture.opened.is_empty(), "one change, one new stream");
+    assert_eq!(fixture.notices.lock().unwrap().len(), 2);
+    assert!(!capture.is_lost());
+}
+
+#[test]
+fn stopping_does_not_wait_for_an_open_call_that_hangs() {
+    let answers = vec![Answer::Device("Speakers"), Answer::Hang];
+    let fixture = start(answers, MissingDevice::Refuse);
+    let capture = fixture.capture.unwrap();
+    let (stream, events) = fixture.opened.recv_timeout(PATIENCE).unwrap();
+    let reason = "changed".into();
+    events
+        .send(LoopbackEvent::StreamFailed { stream, reason })
+        .unwrap();
+    // Silence keeps flowing while Windows does not answer.
+    wait_until("ten chunks", || fixture.chunks.len() >= 10);
+    let stopping = Instant::now();
+    drop(capture);
+    assert!(stopping.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn a_start_with_no_output_device_fails_unless_the_caller_can_wait() {
+    let refused = start(vec![Answer::NoDevice], MissingDevice::Refuse);
+    assert_eq!(refused.capture.err(), Some(OpenError::NoOutputDevice));
+
+    let waiting = start(vec![Answer::NoDevice], MissingDevice::WaitForOne);
+    let capture = waiting.capture.unwrap();
+    assert_eq!(capture.device(), None);
+    waiting.chunks.recv_timeout(PATIENCE).unwrap();
+    assert!(!capture.is_lost());
+    assert_eq!(*waiting.notices.lock().unwrap(), [Notice::NoOutputDevice]);
+}
+
+#[test]
+fn a_start_that_keeps_failing_returns_the_reason() {
+    let started = Instant::now();
+    let fixture = start(vec![Answer::Error], MissingDevice::WaitForOne);
+    assert_eq!(
+        fixture.capture.err(),
+        Some(OpenError::Failed("refused".into()))
+    );
+    assert!(started.elapsed() < Duration::from_secs(8));
+}
+
+#[test]
+fn a_communications_device_that_hangs_does_not_delay_the_default() {
+    let answers = vec![Answer::Device("Speakers"), Answer::Device("Headphones")];
+    let fixture = start_both(answers, vec![Answer::Hang], MissingDevice::Refuse);
+    let capture = fixture.capture.unwrap();
+    let (stream, events) = fixture.opened.recv_timeout(PATIENCE).unwrap();
+    let reason = "changed".into();
+    events
+        .send(LoopbackEvent::StreamFailed { stream, reason })
+        .unwrap();
+    wait_until("the new default", || {
+        capture.device().as_deref() == Some("Headphones")
+    });
+    wait_until("ten chunks", || fixture.chunks.len() >= 10);
+    assert!(!capture.is_lost());
+}
+
+#[test]
+fn a_second_device_for_calls_is_opened_beside_the_default() {
+    let answers = vec![Answer::Device("Speakers")];
+    let communications = vec![Answer::Device("Headset")];
+    let fixture = start_both(answers, communications, MissingDevice::Refuse);
+    let capture = fixture.capture.unwrap();
+    wait_until("both devices", || {
+        capture.device().as_deref() == Some("Speakers + Headset")
+    });
+    fixture.chunks.recv_timeout(PATIENCE).unwrap();
+}
