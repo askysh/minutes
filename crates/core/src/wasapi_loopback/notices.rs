@@ -1,7 +1,7 @@
 //! Tells the user about changes in system-audio capture.
 
 use super::engine::Notice;
-use crate::microphone_recovery::log_lost_part;
+use crate::microphone_recovery::{log_lost_part, Side};
 use chrono::{DateTime, Local};
 use std::cell::Cell;
 
@@ -26,7 +26,7 @@ impl Reporter {
 
     fn end_lost_part(&self) {
         if let Some(from) = self.lost_since.take() {
-            log_lost_part("call", from);
+            log_lost_part(Side::Call, from);
         }
     }
 }

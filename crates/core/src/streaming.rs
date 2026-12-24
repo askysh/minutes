@@ -265,7 +265,12 @@ impl AudioStream {
     pub fn start(device_override: Option<&str>) -> Result<Self, CaptureError> {
         let host = crate::capture::cached_default_host();
         let device = crate::capture::select_input_device(host, device_override)?;
-        Self::open(&device, None)
+        Self::start_on(&device)
+    }
+
+    /// Like `start`, with a device that is already chosen.
+    pub(crate) fn start_on(device: &cpal::Device) -> Result<Self, CaptureError> {
+        Self::open(device, None)
     }
 
     /// Like `start`, but silence takes the place of audio that the device lost. Use

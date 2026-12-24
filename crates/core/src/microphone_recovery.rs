@@ -1,9 +1,11 @@
-//! Keeps the microphone of a call recording alive while devices come and go.
+//! Keeps one side of a recording alive while devices come and go.
 //!
 //! A Bluetooth headset that is switched off takes its microphone with it, and it
-//! can come back a second later or never. The call side keeps recording all that
+//! can come back a second later or never. The rest of the recording goes on all that
 //! time, so nothing here waits: each attempt to open a microphone runs on a new
 //! thread, and there is no limit on how often.
+//!
+//! The call side of a macOS call uses the same code. It counts as a "microphone" here.
 
 use crate::error::CaptureError;
 use chrono::{DateTime, Local};
@@ -17,14 +19,17 @@ const RETRY: Duration = Duration::from_millis(250);
 /// Pause between two attempts to move away from a microphone that works.
 const MOVE_RETRY: Duration = Duration::from_secs(2);
 
-/// How often the microphone in use is compared with the one that Windows prefers.
+/// How often the microphone in use is compared with the one that the system prefers.
 const ROUTE_CHECK: Duration = Duration::from_millis(500);
 
-/// An attempt that takes longer hangs inside Windows, and the next one starts.
+/// An attempt that takes longer hangs inside the system, and the next one starts.
 const HANGS: Duration = Duration::from_secs(5);
 
 /// A microphone always sends packets, also while nobody speaks.
 const NO_AUDIO: Duration = Duration::from_secs(2);
+
+/// A shorter time with no packets is jitter. The files get silence for a longer one.
+pub(crate) const BREAK: Duration = Duration::from_millis(400);
 
 /// The first packet of a Bluetooth headset can take several seconds.
 const NO_FIRST_AUDIO: Duration = Duration::from_secs(10);
@@ -37,23 +42,75 @@ pub(crate) fn stand_in(attempt: u32, patience: u32) -> Option<usize> {
     (late % 2 == 0).then_some(late as usize / 2)
 }
 
+/// What the user hears about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "streaming"), allow(dead_code))]
+pub(crate) enum Side {
+    /// Your side of a call.
+    Microphone,
+    /// All of a recording that has no call side.
+    OnlyMicrophone,
+    Call,
+}
+
+impl Side {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Microphone | Self::OnlyMicrophone => "microphone",
+            Self::Call => "call",
+        }
+    }
+
+    fn report_lost(self, name: &str) {
+        let (step, message) = match self {
+            Self::Microphone => ("microphone_lost", format!("The microphone \"{name}\" stopped. Your side is silent until a microphone works again.")),
+            Self::OnlyMicrophone => ("microphone_lost", format!("The microphone \"{name}\" stopped. The recording continues, and it is silent until a microphone works again.")),
+            Self::Call => ("system_audio_interrupted", "System audio capture was interrupted. Reconnecting. The recording continues.".into()),
+        };
+        crate::capture::report_capture(step, &message);
+    }
+
+    fn report_opened(self, name: &str) {
+        let (step, message) = match self {
+            Self::Microphone => (
+                "microphone_opened",
+                format!("Your side is now recorded from \"{name}\"."),
+            ),
+            Self::OnlyMicrophone => (
+                "microphone_opened",
+                format!("The recording now uses \"{name}\"."),
+            ),
+            Self::Call => (
+                "system_audio_route_changed",
+                format!("System audio is now recorded from \"{name}\"."),
+            ),
+        };
+        crate::capture::report_capture(step, &message);
+    }
+}
+
 /// Writes down that one side of a recording has no audio between two times. An app
 /// can read these entries from the log file, and compare them with its start time.
-pub(crate) fn log_lost_part(side: &str, from: DateTime<Local>) {
+pub(crate) fn log_lost_part(side: Side, from: DateTime<Local>) {
     let to = Local::now();
     let seconds = (to - from).num_milliseconds() as f64 / 1000.0;
     if seconds < 0.1 {
         return; // less than one chunk
     }
+    let tag = side.tag();
+    let part = match side {
+        Side::OnlyMicrophone => "recording".into(),
+        _ => format!("{tag} side of the recording"),
+    };
     crate::logging::append_log(&serde_json::json!({
         "ts": to.to_rfc3339(),
         "level": "warn",
         "step": "recording_part_lost",
-        "side": side,
+        "side": tag,
         "from": from.to_rfc3339(),
         "to": to.to_rfc3339(),
         "seconds": seconds,
-        "message": format!("The {side} side of the recording is silent for {seconds:.1} seconds."),
+        "message": format!("The {part} is silent for {seconds:.1} seconds."),
     }))
     .ok();
 }
@@ -73,6 +130,8 @@ pub(crate) trait MicrophoneSource: Send + Sync + 'static {
 
     /// The device that the recording should use now, if there is one.
     fn preferred(&self) -> Option<cpal::DeviceId>;
+
+    fn side(&self) -> Side;
 
     /// Opens a microphone and waits for its first audio. The audio is cut into
     /// chunks that begin at `origin` plus whole chunks.
@@ -115,11 +174,9 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
     ) -> Option<Option<S::Microphone>> {
         if let Some(microphone) = current {
             if self.is_dead(microphone, now) {
-                self.report("microphone_lost", &format!(
-                    "The microphone \"{}\" stopped. Your side is silent until a microphone works again.",
-                    microphone.name()
-                ));
-                self.lost_since = Some(Local::now());
+                self.source.side().report_lost(microphone.name());
+                // It was silent before it counted as dead.
+                self.lost_since = Some(long_ago(now.saturating_duration_since(self.heard.1)));
                 self.elsewhere = false;
                 self.opening.start_over();
                 return Some(current.take());
@@ -147,10 +204,12 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
             })?;
         match result {
             Ok(microphone) if wanted => {
-                self.report(
-                    "microphone_opened",
-                    &format!("Your side is now recorded from \"{}\".", microphone.name()),
-                );
+                self.source.side().report_opened(microphone.name());
+                // The one before can stop at the moment when a better one appears.
+                let silent = now.saturating_duration_since(self.heard.1);
+                if current.is_some() && silent >= BREAK {
+                    self.lost_since = Some(long_ago(silent));
+                }
                 self.heard = (0, now);
                 self.route_checked = now;
                 self.elsewhere = false;
@@ -165,9 +224,9 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
             Err(error) => {
                 // The same error can come back four times per second.
                 let error = error.to_string();
-                tracing::debug!(%error, "no microphone");
+                tracing::debug!(%error, "no audio device");
                 if error != self.last_error {
-                    tracing::warn!(%error, "the microphone is not available yet");
+                    tracing::warn!(%error, side = self.source.side().tag(), "the audio device is not available yet");
                     self.last_error = error;
                 }
                 None
@@ -179,6 +238,12 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
         let packets = microphone.packets();
         // Nothing arrives while the computer sleeps, and that is no fault.
         let slept = now.saturating_duration_since(self.polled) >= NO_AUDIO;
+        // At the last poll there was still nothing new, so this much is no jitter.
+        let silent = self.polled.saturating_duration_since(self.heard.1);
+        if !slept && packets != self.heard.0 && self.heard.0 != 0 && silent >= BREAK {
+            let ended = now.saturating_duration_since(self.heard.1);
+            log_lost_part(self.source.side(), long_ago(ended));
+        }
         self.polled = now;
         if slept || packets != self.heard.0 {
             self.heard = (packets, now);
@@ -191,13 +256,9 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
         microphone.has_error() || now.saturating_duration_since(self.heard.1) >= limit
     }
 
-    fn report(&self, step: &str, message: &str) {
-        crate::capture::report_call_capture(step, message);
-    }
-
     fn end_lost_part(&mut self) {
         if let Some(from) = self.lost_since.take() {
-            log_lost_part("microphone", from);
+            log_lost_part(self.source.side(), from);
         }
     }
 }
@@ -207,6 +268,10 @@ impl<S: MicrophoneSource> Drop for MicrophoneRecovery<S> {
     fn drop(&mut self) {
         self.end_lost_part();
     }
+}
+
+fn long_ago(time: Duration) -> DateTime<Local> {
+    Local::now() - time
 }
 
 /// Closing a Bluetooth microphone can take half a second, and nothing may wait.
@@ -250,7 +315,7 @@ impl<T: Send + 'static> BackgroundOpen<T> {
         if let Some((worker, _)) = self.worker.take_if(|(worker, _)| worker.is_finished()) {
             let result = worker.join().unwrap_or_else(|_| {
                 Err(CaptureError::Io(std::io::Error::other(
-                    "opening the microphone failed unexpectedly",
+                    "opening the audio device failed unexpectedly",
                 )))
             });
             return Some(self.finish(result, now));
@@ -258,7 +323,7 @@ impl<T: Send + 'static> BackgroundOpen<T> {
         let hangs = |since: Instant| now.saturating_duration_since(since) >= HANGS;
         if self.worker.take_if(|(_, since)| hangs(*since)).is_some() {
             // The thread closes what it opens, if it ever returns.
-            let error = std::io::Error::other("Windows does not answer");
+            let error = std::io::Error::other("the audio system does not answer");
             return Some(self.finish(Err(CaptureError::Io(error)), now));
         }
         let due = |retry| {

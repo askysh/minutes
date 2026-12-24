@@ -87,6 +87,10 @@ impl MicrophoneSource for FakeSource {
         (!windows.default.is_empty()).then(|| id(windows.default))
     }
 
+    fn side(&self) -> Side {
+        Side::Microphone
+    }
+
     fn open(&self, attempt: u32, _origin: Instant) -> Result<FakeMicrophone, CaptureError> {
         let mut windows = self.windows();
         let default = windows.default;
