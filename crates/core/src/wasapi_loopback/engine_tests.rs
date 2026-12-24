@@ -422,3 +422,38 @@ fn when_both_roles_meet_on_one_device_again_the_delay_goes_away() {
     assert_eq!(session.level_at(5_000), 0.25);
     assert_eq!(session.engine.device().as_deref(), Some("Speakers"));
 }
+
+#[test]
+fn a_communications_device_that_joins_later_is_heard_at_the_right_time() {
+    let mut session = Session::running();
+    session.play(default(1), 5_000, 0.25);
+    session.one_device = false;
+    let quiet = session.opens_of(Role::Communications);
+    while session.opens_of(Role::Communications) == quiet {
+        session.play(default(1), TICK_MS, 0.25);
+    }
+    let headset = session.last_open(Role::Communications);
+    session.open(headset, "Headset");
+    session.play(default(1), 1_000, 0.25);
+    let call_begins = session.now_ms;
+    session.play_all(&[(default(1), 0.25), (headset, 0.5)], 2_000);
+    session.idle(500);
+    session.assert_even_chunks();
+    assert_eq!(session.level_at(call_begins - 20), 0.25);
+    assert_eq!(session.level_at(call_begins + 20), 0.75);
+}
+
+#[test]
+fn a_fast_change_of_device_does_not_shift_the_audio_after_it() {
+    let mut session = Session::running();
+    session.play(default(1), 1_000, 0.25);
+    // One tick is too short to be a gap, but the time has passed all the same.
+    session.fail(default(1));
+    session.idle(TICK_MS);
+    session.open(default(2), "Headphones");
+    let resumes = session.now_ms;
+    session.play(default(2), 1_000, 0.5);
+    session.idle(500);
+    assert_eq!(session.level_at(resumes - 5), 0.0);
+    assert_eq!(session.level_at(resumes + 5), 0.5);
+}
