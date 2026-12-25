@@ -118,6 +118,53 @@ impl LineSound {
 
     /// Whose sound the microphone holds.
     pub(crate) fn heard(&self) -> Heard {
+        let tracks = Tracks {
+            microphone: Track::new(&self.microphone),
+            system: Track::new(&self.system),
+        };
+        tracks.heard()
+    }
+}
+
+/// The samples of one track, with the sum of their squares up to each sample.
+/// The search needs the level at thousands of delays for each line.
+struct Track<'a> {
+    samples: &'a [f32],
+    power_before: Vec<f64>,
+}
+
+impl<'a> Track<'a> {
+    fn new(samples: &'a [f32]) -> Self {
+        let mut sum = 0.0;
+        let mut power_before = vec![sum];
+        power_before.extend(samples.iter().map(|&sample| {
+            sum += f64::from(sample).powi(2);
+            sum
+        }));
+        Self {
+            samples,
+            power_before,
+        }
+    }
+
+    fn part(&self, at: usize) -> Option<&[f32]> {
+        self.samples.get(at..at + PART)
+    }
+
+    /// The sum of the squares of the part at `at`.
+    fn power(&self, at: usize) -> f32 {
+        (self.power_before[at + PART] - self.power_before[at]) as f32
+    }
+}
+
+/// Both tracks of a [`LineSound`], ready for the search.
+struct Tracks<'a> {
+    microphone: Track<'a>,
+    system: Track<'a>,
+}
+
+impl Tracks<'_> {
+    fn heard(&self) -> Heard {
         let parts = self.audible_parts();
         if parts.len() < MIN_PARTS {
             return Heard::Unsure;
@@ -142,7 +189,7 @@ impl LineSound {
 
     /// The start of each part that can be heard.
     fn audible_parts(&self) -> Vec<usize> {
-        let starts = (0..self.microphone.len() / PART).map(|part| part * PART);
+        let starts = (0..self.microphone.samples.len() / PART).map(|part| part * PART);
         let starts: Vec<usize> = starts.collect();
         let loudest = starts.iter().map(|&at| self.level(at)).fold(0.0, f32::max);
         let floor = loudest * 10f32.powf(-QUIET_DB / 20.0);
@@ -153,8 +200,7 @@ impl LineSound {
     }
 
     fn level(&self, at: usize) -> f32 {
-        let part = &self.microphone[at..at + PART];
-        dot(part, part).sqrt()
+        self.microphone.power(at).sqrt()
     }
 
     /// The delay at which the part at `at` matches the system sound best.
@@ -186,8 +232,8 @@ impl LineSound {
                 reach = DELAY_STEP;
                 matching += 1;
                 is_ahead |= found < 0;
-                echo += self.level(at).powi(2);
-                original += self.system_part(at, found).map_or(0.0, |s| dot(s, s));
+                echo += self.microphone.power(at);
+                original += system_at(at, found).map_or(0.0, |from| self.system.power(from));
             }
         }
         if is_ahead && echo >= original * LEAD_LEVEL * LEAD_LEVEL {
@@ -196,33 +242,33 @@ impl LineSound {
         matching
     }
 
-    /// The system sound `delay` samples before the part at `at`.
-    fn system_part(&self, at: usize, delay: isize) -> Option<&[f32]> {
-        let from = at.checked_add_signed(MAX_DELAY - delay)?;
-        self.system.get(from..from + PART)
-    }
-
     /// How much the part at `at` is a copy of the system sound `delay`
     /// samples before it, from 0 to 1. The sign of the match does not count,
     /// because a loudspeaker can turn it.
     fn match_at(&self, at: usize, delay: isize) -> f32 {
-        let Some(system) = self.system_part(at, delay) else {
+        let from = system_at(at, delay);
+        let Some((from, system)) = from.and_then(|from| Some((from, self.system.part(from)?)))
+        else {
             return 0.0;
         };
-        let microphone = &self.microphone[at..at + PART];
-        let power = dot(microphone, microphone) * dot(system, system);
+        let power = self.microphone.power(at) * self.system.power(from);
         if power <= f32::MIN_POSITIVE {
             return 0.0;
         }
-        dot(microphone, system).abs() / power.sqrt()
+        dot(&self.microphone.samples[at..at + PART], system).abs() / power.sqrt()
     }
+}
+
+/// Where the system track has the sound that is `delay` samples before the
+/// microphone part at `at`.
+fn system_at(at: usize, delay: isize) -> Option<usize> {
+    at.checked_add_signed(MAX_DELAY - delay)
 }
 
 /// The sum of the products, in lanes that the compiler can put in vectors.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut lanes = [0.0f32; 16];
-    let (a, b) = (a.chunks_exact(16), b.chunks_exact(16));
-    for (a, b) in a.zip(b) {
+    for (a, b) in a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
         for lane in 0..16 {
             lanes[lane] += a[lane] * b[lane];
         }
