@@ -4,7 +4,8 @@
 //! come out under the user's name as well. The words alone do not prove that:
 //! the user can say the same thing. The sound does. An echo is a copy of the
 //! system track, late by the way through the air and the audio buffers, and
-//! that delay does not change inside one line. So each part of the line that
+//! that delay does not change inside one line. When the capture put a track
+//! back after a device change, the copy can also be a little early. So each part of the line that
 //! can be heard must match the system track at one delay. A word of the user
 //! has no match, and then the line stays.
 //!
@@ -27,14 +28,26 @@ const RATE: usize = CANONICAL_SAMPLE_RATE as usize;
 /// fills most of it.
 const PART: usize = RATE / 4;
 
-/// The longest delay of an echo: 500 ms. It must not be negative. When the
-/// microphone is first, the other side sends the user's voice back, and the
-/// microphone has the original.
-const MAX_DELAY: usize = RATE / 2;
+/// The longest delay of an echo: 500 ms.
+const MAX_DELAY: isize = RATE as isize / 2;
+
+/// How far an echo can be ahead of the system track: 60 ms. After a device
+/// change each track goes on in whole slots of 100 ms, so it can be half a slot
+/// from its true place. On a Mac an echo came 3 ms early after one change and
+/// 49 ms late after the next one.
+///
+/// The microphone is also first when the other side sends the user's voice
+/// back. That takes longer: 127 ms in the same call. See also [`LEAD_LEVEL`].
+const MAX_LEAD: isize = RATE as isize * 60 / 1000;
+
+/// An echo that is ahead must have less than half the level of the system
+/// sound. On loudspeakers it had 40% or less. When the user's voice comes back,
+/// the microphone has the original, which is the louder one.
+const LEAD_LEVEL: f32 = 0.5;
 
 /// How far the delay can move from one part to the next: 1 ms. The clocks of
 /// two devices are not equally fast.
-const DELAY_STEP: usize = RATE / 1000;
+const DELAY_STEP: isize = RATE as isize / 1000;
 
 /// The least match of a part, as a correlation from 0 to 1.
 const MIN_MATCH: f32 = 0.25;
@@ -62,7 +75,7 @@ pub(crate) enum Heard {
 }
 
 /// The microphone samples of one line, and the system samples from
-/// [`MAX_DELAY`] before it to its end.
+/// [`MAX_DELAY`] before it to [`MAX_LEAD`] after it.
 pub(crate) struct LineSound {
     microphone: Vec<f32>,
     system: Vec<f32>,
@@ -84,17 +97,23 @@ impl LineSound {
                 system: Vec::new(),
             });
         }
-        let lead = MAX_DELAY as f64 / RATE as f64;
         let microphone = read_span(voice, start, end)?;
-        let mut before = read_span(system, (start - lead).max(0.0), end)?;
+        if microphone.is_empty() {
+            return Ok(Self {
+                microphone,
+                system: Vec::new(),
+            });
+        }
+        let before = MAX_DELAY as f64 / RATE as f64;
+        let after = MAX_LEAD as f64 / RATE as f64;
+        let mut system = read_span(system, (start - before).max(0.0), end + after)?;
         // At the start of a recording there is less system sound before the
-        // line than the longest delay.
-        let missing = (lead - start).max(0.0) * RATE as f64;
-        before.splice(0..0, std::iter::repeat_n(0.0, missing.round() as usize));
-        Ok(Self {
-            microphone,
-            system: before,
-        })
+        // line than the longest delay, and at its end there is none after it.
+        let missing = (before - start).max(0.0) * RATE as f64;
+        system.splice(0..0, std::iter::repeat_n(0.0, missing.round() as usize));
+        let whole = microphone.len() + (MAX_DELAY + MAX_LEAD) as usize;
+        system.resize(whole.max(system.len()), 0.0);
+        Ok(Self { microphone, system })
     }
 
     /// Whose sound the microphone holds.
@@ -139,23 +158,26 @@ impl LineSound {
     }
 
     /// The delay at which the part at `at` matches the system sound best.
-    fn delay_of(&self, at: usize) -> usize {
-        let match_at = |delay: usize| self.match_at(at, delay);
-        (0..=MAX_DELAY)
+    fn delay_of(&self, at: usize) -> isize {
+        let match_at = |delay: isize| self.match_at(at, delay);
+        (-MAX_LEAD..=MAX_DELAY)
             .map(|delay| (delay, match_at(delay)))
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map_or(0, |(delay, _)| delay)
     }
 
-    /// How many parts are a copy of the system sound at about `delay`.
-    fn matching_parts(&self, parts: &[usize], delay: usize) -> usize {
+    /// How many parts are a copy of the system sound at about `delay`. None
+    /// when the copy is ahead and too loud for an echo.
+    fn matching_parts(&self, parts: &[usize], delay: isize) -> usize {
         // From the part that gave the delay the clocks drift both ways, so
         // the search starts at the first part with a wider look.
         let mut delay = delay;
         let mut reach = 4 * DELAY_STEP;
         let mut matching = 0;
+        let mut is_ahead = false;
+        let (mut echo, mut original) = (0.0, 0.0);
         for &at in parts {
-            let near = delay.saturating_sub(reach)..=(delay + reach).min(MAX_DELAY);
+            let near = (delay - reach).max(-MAX_LEAD)..=(delay + reach).min(MAX_DELAY);
             let best = near
                 .map(|delay| (delay, self.match_at(at, delay)))
                 .max_by(|a, b| a.1.total_cmp(&b.1));
@@ -163,17 +185,28 @@ impl LineSound {
                 delay = found;
                 reach = DELAY_STEP;
                 matching += 1;
+                is_ahead |= found < 0;
+                echo += self.level(at).powi(2);
+                original += self.system_part(at, found).map_or(0.0, |s| dot(s, s));
             }
+        }
+        if is_ahead && echo >= original * LEAD_LEVEL * LEAD_LEVEL {
+            return 0;
         }
         matching
     }
 
+    /// The system sound `delay` samples before the part at `at`.
+    fn system_part(&self, at: usize, delay: isize) -> Option<&[f32]> {
+        let from = at.checked_add_signed(MAX_DELAY - delay)?;
+        self.system.get(from..from + PART)
+    }
+
     /// How much the part at `at` is a copy of the system sound `delay`
-    /// samples before it, from 0 to 1. The sign does not count, because a
-    /// loudspeaker can turn it.
-    fn match_at(&self, at: usize, delay: usize) -> f32 {
-        let from = at + MAX_DELAY - delay;
-        let Some(system) = self.system.get(from..from + PART) else {
+    /// samples before it, from 0 to 1. The sign of the match does not count,
+    /// because a loudspeaker can turn it.
+    fn match_at(&self, at: usize, delay: isize) -> f32 {
+        let Some(system) = self.system_part(at, delay) else {
             return 0.0;
         };
         let microphone = &self.microphone[at..at + PART];
@@ -266,14 +299,18 @@ mod tests {
         }
     }
 
-    /// The system track from `MAX_DELAY` before the line, and a microphone
-    /// that hears it `delay` later, with room noise.
-    fn echo(delay: usize) -> LineSound {
-        let system = talk(3, 5.5);
-        let mut microphone = vec![0.0; system.len() - MAX_DELAY];
-        add(&mut microphone, &system[MAX_DELAY - delay..], 0, 0.2);
+    /// Where the line starts in the system track.
+    const LINE: usize = MAX_DELAY as usize;
+
+    /// The system track around a line, and a microphone that hears it `delay`
+    /// later, with room noise.
+    fn echo(delay: isize) -> LineSound {
+        let system = talk(3, 5.56);
+        let mut microphone = vec![0.0; 5 * RATE];
+        let from = LINE.checked_add_signed(-delay).unwrap();
+        add(&mut microphone, &system[from..], 0, 0.2);
         // A second way through the room.
-        add(&mut microphone, &system[MAX_DELAY - delay - 90..], 0, 0.08);
+        add(&mut microphone, &system[from - 90..], 0, 0.08);
         add(&mut microphone, &talk(77, 5.0), 0, 0.05);
         LineSound { microphone, system }
     }
@@ -286,6 +323,18 @@ mod tests {
     }
 
     #[test]
+    fn an_echo_can_be_ahead_after_a_device_change() {
+        // 3 ms, and half a slot.
+        for lead in [52, 800] {
+            assert_eq!(echo(-lead).heard(), Heard::Echo, "{lead}");
+        }
+        // The user speaks at the end of it.
+        let mut line = echo(-52);
+        add(&mut line.microphone, &talk(9, 1.0), 4 * RATE, 0.8);
+        assert_ne!(line.heard(), Heard::Echo);
+    }
+
+    #[test]
     fn sound_of_the_user_is_no_echo() {
         // The user speaks while the other person speaks.
         let mut line = echo(240);
@@ -295,7 +344,7 @@ mod tests {
         let mut line = echo(240);
         let quiet_part = 3 * RATE;
         line.microphone[quiet_part..quiet_part + RATE / 2].fill(0.0);
-        line.system[MAX_DELAY + quiet_part - 240..][..RATE / 2].fill(0.0);
+        line.system[LINE + quiet_part - 240..][..RATE / 2].fill(0.0);
         assert_eq!(line.heard(), Heard::Echo);
         add(&mut line.microphone, &talk(9, 0.4), quiet_part, 0.2);
         assert_ne!(line.heard(), Heard::Echo);
@@ -307,10 +356,15 @@ mod tests {
 
     #[test]
     fn the_user_coming_back_from_the_other_side_is_no_echo() {
-        let microphone = talk(5, 5.0);
-        let mut system = vec![0.0; microphone.len() + MAX_DELAY];
-        add(&mut system, &microphone, MAX_DELAY + 1_800, 0.5);
-        assert_eq!(LineSound { microphone, system }.heard(), Heard::User);
+        // The way back takes longer than an echo can be ahead. When a track is
+        // not in its true place, it can look shorter. Then the level says it.
+        for (back, gain) in [(1_800, 0.5), (700, 0.1), (700, 1.0)] {
+            let microphone = talk(5, 5.0);
+            let mut system = vec![0.0; LINE + microphone.len() + MAX_LEAD as usize];
+            add(&mut system, &microphone, LINE + back, gain);
+            let line = LineSound { microphone, system };
+            assert_eq!(line.heard(), Heard::User, "{back} {gain}");
+        }
     }
 
     #[test]
@@ -327,7 +381,7 @@ mod tests {
     #[test]
     fn a_span_is_read_from_tracks_with_other_formats() {
         let dir = tempfile::tempdir().unwrap();
-        let write = |name: &str, rate: u32, channels: u16, delay_secs: f64| {
+        let write = |name: &str, rate: u32, channels: u16, delay_secs: f64, gain: f32| {
             let path = dir.path().join(name);
             let spec = hound::WavSpec {
                 channels,
@@ -339,7 +393,8 @@ mod tests {
             let mut out = hound::WavWriter::create(&path, spec).unwrap();
             for n in 0..8 * rate as usize {
                 let at = (n as f64 / f64::from(rate) - delay_secs) * RATE as f64;
-                let sample = if at < 0.0 { 0.0 } else { sound[at as usize] };
+                let heard = (at >= 0.0).then(|| sound.get(at as usize)).flatten();
+                let sample = heard.map_or(0.0, |sample| sample * gain);
                 for _ in 0..channels {
                     out.write_sample((sample * 20_000.0) as i16).unwrap();
                 }
@@ -347,12 +402,16 @@ mod tests {
             out.finalize().unwrap();
             path
         };
-        let voice = write("voice.wav", 16_000, 1, 0.03);
-        let system = write("system.wav", 48_000, 2, 0.0);
+        let voice = write("voice.wav", 16_000, 1, 0.03, 1.0);
+        let ahead = write("ahead.wav", 16_000, 1, -0.05, 0.3);
+        let system = write("system.wav", 48_000, 2, 0.0, 1.0);
         for (start, end) in [(0.0, 3.0), (0.2, 3.0), (4.0, 7.5), (5.0, 20.0)] {
             let line = LineSound::read(&voice, &system, start, end).unwrap();
             assert_eq!(line.heard(), Heard::Echo, "{start}..{end}");
         }
+        // Up to the end of the tracks, where no system sound follows.
+        let line = LineSound::read(&ahead, &system, 5.0, 20.0).unwrap();
+        assert_eq!(line.heard(), Heard::Echo);
         // After the end of both tracks, and a line with an end that is an
         // hour away: the second one must not read an hour of sound.
         for (start, end) in [(9.0, 12.0), (0.0, 3_600.0)] {
