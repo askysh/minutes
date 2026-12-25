@@ -69,6 +69,16 @@ pub struct FilterStats {
 }
 
 impl FilterStats {
+    /// Add what one more decoder call did.
+    pub(crate) fn add_call(&mut self, other: &FilterStats) {
+        self.samples_after_silence_strip += other.samples_after_silence_strip;
+        self.raw_segments += other.raw_segments;
+        self.skipped_no_speech += other.skipped_no_speech;
+        self.after_no_speech_filter += other.after_no_speech_filter;
+        self.rescued_no_speech += other.rescued_no_speech;
+        self.sherpa_fell_back_to_whisper |= other.sherpa_fell_back_to_whisper;
+    }
+
     /// Human-readable summary of what each layer removed.
     pub fn diagnosis(&self) -> String {
         let mut parts = Vec::new();
@@ -364,6 +374,9 @@ pub struct DecodeHints {
     // Independent capture sources must share their original clock. Removing
     // quiet intervals from just one source would make timestamp merging wrong.
     preserve_source_timeline: bool,
+    // One pass without the retries at higher temperatures, and only the lines
+    // that Whisper trusts. See `AudioDecoder::decode_again`.
+    only_sure_words: bool,
 }
 
 impl DecodeHints {
@@ -401,6 +414,7 @@ impl DecodeHints {
             contextual_phrases,
             audio_format_extension: None,
             preserve_source_timeline: false,
+            only_sure_words: false,
         }
     }
 
@@ -939,12 +953,7 @@ pub(crate) struct ChunkLines {
 
 impl ChunkLines {
     pub(crate) fn add_stats(&mut self, other: &FilterStats) {
-        self.stats.samples_after_silence_strip += other.samples_after_silence_strip;
-        self.stats.raw_segments += other.raw_segments;
-        self.stats.skipped_no_speech += other.skipped_no_speech;
-        self.stats.after_no_speech_filter += other.after_no_speech_filter;
-        self.stats.rescued_no_speech += other.rescued_no_speech;
-        self.stats.sherpa_fell_back_to_whisper |= other.sherpa_fell_back_to_whisper;
+        self.stats.add_call(other);
     }
 }
 
@@ -1131,12 +1140,34 @@ impl crate::decode_groups::AudioDecoder for WhisperCall<'_> {
         &mut self,
         audio: &[f32],
     ) -> Result<Option<crate::decode_groups::DecodedAudio>, TranscribeError> {
+        self.decode_with(audio, self.hints)
+    }
+
+    fn decode_again(
+        &mut self,
+        audio: &[f32],
+    ) -> Result<Option<crate::decode_groups::DecodedAudio>, TranscribeError> {
+        let hints = DecodeHints {
+            only_sure_words: true,
+            ..self.hints.clone()
+        };
+        self.decode_with(audio, &hints)
+    }
+}
+
+#[cfg(feature = "whisper")]
+impl WhisperCall<'_> {
+    fn decode_with(
+        &self,
+        audio: &[f32],
+        hints: &DecodeHints,
+    ) -> Result<Option<crate::decode_groups::DecodedAudio>, TranscribeError> {
         match transcribe_whisper_samples_on_clock(
             self.ctx,
             audio,
             Path::new("<decode-group>"),
             self.config,
-            self.hints,
+            hints,
             DECODE_GROUP_CLOCK,
         ) {
             Ok(result) => Ok(Some(crate::decode_groups::DecodedAudio {
@@ -1988,6 +2019,28 @@ fn whisper_pass_stalled(since_progress: std::time::Duration, limit: std::time::D
     since_progress >= limit
 }
 
+/// See [`whisper_is_sure`].
+#[cfg(feature = "whisper")]
+const SURE_MEAN_LOGPROB: f32 = -0.8;
+
+/// Whether Whisper trusts the words of `segment`: the mean of their log
+/// probability is above [`SURE_MEAN_LOGPROB`]. Whisper calls a pass failed
+/// below -1.0 (`logprob_thold`), with the time marks counted too, and still
+/// gives its text. That text is often invented. In a real call, the lines
+/// that were right had -0.54 or more, and an invented sentence had -0.94.
+#[cfg(feature = "whisper")]
+fn whisper_is_sure(
+    ctx: &whisper_rs::WhisperContext,
+    segment: &whisper_rs::WhisperSegment<'_>,
+) -> bool {
+    let words = (0..segment.n_tokens())
+        .filter_map(|index| segment.get_token(index))
+        .filter(|token| token.token_id() < ctx.token_eot())
+        .map(|token| token.token_data().plog);
+    let (sum, count) = words.fold((0.0f32, 0usize), |(sum, count), one| (sum + one, count + 1));
+    count > 0 && sum / count as f32 > SURE_MEAN_LOGPROB
+}
+
 #[cfg(feature = "whisper")]
 fn transcribe_with_whisper(
     ctx: &whisper_rs::WhisperContext,
@@ -2024,6 +2077,9 @@ fn transcribe_with_whisper(
     params.set_n_threads(num_cpus());
     params.set_language(config.transcription.language.as_deref());
     params.set_token_timestamps(true);
+    if hints.only_sure_words {
+        params.set_temperature_inc(0.0);
+    }
     if let Some(initial_prompt) = hints.whisper_initial_prompt() {
         tracing::debug!(
             phrases = hints.combined_phrases(12).len(),
@@ -2098,6 +2154,9 @@ fn transcribe_with_whisper(
 
         let text = text.trim();
         if text.is_empty() {
+            continue;
+        }
+        if hints.only_sure_words && !whisper_is_sure(ctx, &segment) {
             continue;
         }
 
@@ -5576,7 +5635,8 @@ mod tests {
         let group = crate::decode_groups::DecodeGroup {
             chunks: vec![(100 * S, 110 * S), (160 * S, 165 * S)],
         };
-        let samples = vec![0.1f32; 165 * S];
+        let mut samples = vec![0.1f32; 165 * S];
+        samples[107 * S..110 * S].fill(0.0);
         let mut decoder = |_: &[f32]| {
             Ok(Some(crate::decode_groups::DecodedAudio {
                 segments: timed_lines(&result),

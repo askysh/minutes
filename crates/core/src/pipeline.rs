@@ -9,6 +9,7 @@ use crate::notes;
 use crate::person_identity::{is_plausible_person_name, strip_contamination};
 use crate::self_reference::{SelfReferenceEvidence, SelfReferenceResolver};
 use crate::summarize;
+use crate::word_match::is_bracketed_only;
 use chrono::{DateTime, Local};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -7593,27 +7594,6 @@ pub(crate) fn clean_transcript_line(line: &str) -> Option<String> {
     } else {
         Some(cleaned)
     }
-}
-
-/// Whether a transcript line has no words outside `()` or `[]`, as in
-/// "(phone ringing)" or "- [music]". Such a line describes a sound. It says
-/// nothing about the meeting, so it gives no title and no project.
-fn is_bracketed_only(line: &str) -> bool {
-    let mut closing = None;
-    let mut bracketed = false;
-    for c in line.chars() {
-        match closing {
-            Some(end) if c == end => closing = None,
-            Some(_) => {}
-            None if c == '(' || c == '[' => {
-                closing = Some(if c == '(' { ')' } else { ']' });
-                bracketed = true;
-            }
-            None if c.is_alphanumeric() => return false,
-            None => {}
-        }
-    }
-    bracketed && closing.is_none()
 }
 
 fn strip_lead_in_phrase(line: &str) -> String {
