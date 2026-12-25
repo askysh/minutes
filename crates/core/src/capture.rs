@@ -2076,6 +2076,13 @@ impl PendingSourceSlots {
     fn is_live(&self, now: f64) -> bool {
         self.pace.heard().is_some_and(|heard| now - heard < 1.0)
     }
+
+    /// Whether audio that is only late can still arrive. A closed stream sends no more.
+    fn can_be_late(&self, now: f64) -> bool {
+        let heard = self.pace.heard();
+        let late = !self.joins && heard.is_some_and(|heard| now - heard < LATE_AUDIO);
+        late || self.is_live(now)
+    }
 }
 
 #[cfg(feature = "streaming")]
@@ -2109,6 +2116,11 @@ const LATE_START: std::time::Duration = std::time::Duration::from_millis(300);
 /// After this time, one side is written without waiting for the first audio of the other.
 #[cfg(feature = "streaming")]
 const QUIET_START: f64 = 1.0;
+
+/// Audio can come two seconds late and is not lost. The place of a side that pauses stays
+/// free for so long. After that, one side is written without waiting for the other.
+#[cfg(feature = "streaming")]
+const LATE_AUDIO: f64 = 2.4;
 
 /// The first audio of a side that comes back is older than now, by its trial and by the
 /// time that it took to notice that the old stream is dead. So many slots are held back.
@@ -2348,23 +2360,25 @@ impl DualSourceSlots {
         }
         self.next_slot.get_or_insert(0);
         let sides = [&self.voice, &self.system];
-        let live = sides.map(|side| side.is_live(now));
         // A side that was never there yet is only slow to start.
         let starts = |side: &PendingSourceSlots| side.pace.heard().is_none() && !side.joins;
         if ended {
-            let by_clock = self.slot_at(now).filter(|_| live == [false, false]);
+            let live = sides.iter().any(|side| side.is_live(now));
+            let by_clock = self.slot_at(now).filter(|_| !live);
             return by_clock.max(self.last_slot());
         }
-        if sides.iter().any(|side| side.pace.is_waiting())
-            || (sides.into_iter().any(starts) && now < QUIET_START)
-        {
+        if sides.into_iter().any(starts) && now < QUIET_START {
             return None;
         }
-        match live {
+        let held = self.slot_at(now);
+        let held = held.and_then(|slot| slot.checked_sub(HOLD_SLOTS));
+        // The audio of a side that waits goes after its last slot. So all up to there can
+        // be written, also when the two sides wait in turn and one always does.
+        match sides.map(|side| side.can_be_late(now)) {
             [true, true] => self.safe_slot(),
-            [true, false] => self.voice.last?.checked_sub(HOLD_SLOTS),
-            [false, true] => self.system.last?.checked_sub(HOLD_SLOTS),
-            [false, false] => self.slot_at(now)?.checked_sub(HOLD_SLOTS),
+            [true, false] => held.min(self.voice.last?.checked_sub(1)),
+            [false, true] => held.min(self.system.last?.checked_sub(1)),
+            [false, false] => held,
         }
     }
 

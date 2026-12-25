@@ -25,6 +25,8 @@ pub(crate) struct Pace {
 struct Waiting {
     offset: f64,
     since: f64,
+    /// The offset at `since`. Late audio can arrive in many small steps.
+    offset_then: f64,
 }
 
 impl Default for Pace {
@@ -67,6 +69,7 @@ impl Pace {
         self.waiting = Some(Waiting {
             offset: f64::INFINITY,
             since: at,
+            offset_then: f64::INFINITY,
         });
     }
 
@@ -80,8 +83,9 @@ impl Pace {
         self.heard = Some(self.heard.map_or(at, |heard| heard.max(at)));
         if let Some(waiting) = &mut self.waiting {
             // Late audio still arrives.
-            if offset < waiting.offset - 0.05 {
+            if offset < waiting.offset_then - 0.05 {
                 waiting.since = at;
+                waiting.offset_then = offset;
             }
             waiting.offset = waiting.offset.min(offset);
             return;

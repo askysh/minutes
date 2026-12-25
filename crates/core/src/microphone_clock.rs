@@ -56,8 +56,15 @@ pub(crate) struct MicrophoneClock {
     stalled_early: bool,
     /// The audio after a pause. The part that is late arrives all at once.
     held: Vec<f32>,
-    /// Since when it waits, and how far the count was behind the clock at the least.
-    waiting: Option<(Instant, i64)>,
+    waiting: Option<Waiting>,
+}
+
+struct Waiting {
+    since: Instant,
+    /// How far the count was behind the clock at the least, and at `since`. Late audio
+    /// can arrive in many small steps.
+    least: i64,
+    least_then: i64,
 }
 
 impl MicrophoneClock {
@@ -82,15 +89,18 @@ impl MicrophoneClock {
         now: Instant,
         mut write: impl FnMut(&[f32], Instant),
     ) {
-        let pause = self
-            .running
-            .map(|(_, last)| now.saturating_duration_since(last));
-        let paused = pause.is_some_and(|pause| pause > LATE);
+        let last = self.running.map_or(now, |(_, last)| last);
+        let pause = now.saturating_duration_since(last);
+        let paused = pause > LATE;
         if paused {
             self.end_wait(now, &mut write);
         }
-        if paused && pause < Some(ASLEEP) {
-            self.waiting = Some((now, i64::MAX));
+        if paused && pause < ASLEEP {
+            self.waiting = Some(Waiting {
+                since: now,
+                least: i64::MAX,
+                least_then: i64::MAX,
+            });
         }
         if self.waiting.is_none() {
             let missing = self.missing_before(samples, now);
@@ -100,14 +110,15 @@ impl MicrophoneClock {
         }
         self.held.extend_from_slice(samples);
         let behind = self.behind_at(now, self.held.len() as i64);
-        let Some((since, least)) = &mut self.waiting else {
+        let Some(waiting) = &mut self.waiting else {
             return;
         };
-        if behind < least.saturating_sub(NOTICEABLE) {
-            *since = now;
+        if behind < waiting.least_then.saturating_sub(NOTICEABLE) {
+            waiting.since = now;
+            waiting.least_then = behind;
         }
-        *least = behind.min(*least);
-        let settled = now.saturating_duration_since(*since) >= LATE;
+        waiting.least = behind.min(waiting.least);
+        let settled = now.saturating_duration_since(waiting.since) >= LATE;
         if let Some((_, last)) = &mut self.running {
             *last = now;
         }
@@ -117,10 +128,10 @@ impl MicrophoneClock {
     }
 
     fn end_wait(&mut self, now: Instant, write: &mut impl FnMut(&[f32], Instant)) {
-        let Some((_, behind)) = self.waiting.take() else {
+        let Some(Waiting { least, .. }) = self.waiting.take() else {
             return;
         };
-        let missing = if behind >= NOTICEABLE { behind } else { 0 };
+        let missing = if least >= NOTICEABLE { least } else { 0 };
         self.written += missing + self.held.len() as i64;
         self.behind.clear();
         let origin = self.origin(now);
@@ -335,6 +346,23 @@ mod tests {
                 assert_eq!(microphone.inserted, [], "{stall} ms, level {level}");
                 assert_eq!(microphone.written, 2_900 * 160);
             }
+        }
+    }
+
+    /// The late packets come one by one, and all of them need longer than `LATE`.
+    #[test]
+    fn late_audio_that_arrives_slowly_is_written_once() {
+        for step in [1, 3, 5, 7] {
+            let mut microphone = Microphone::new();
+            let mut last = 0;
+            for index in 0..2_900_u64 {
+                let at = 10 + index * 10;
+                let stalled = (5_000..6_900).contains(&at);
+                last = (last + step).max(if stalled { 6_900 } else { at });
+                microphone.packet(last, 0.1);
+            }
+            assert_eq!(microphone.inserted, [], "{step} ms between two packets");
+            assert_eq!(microphone.written, 2_900 * 160);
         }
     }
 

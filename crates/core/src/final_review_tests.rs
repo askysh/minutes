@@ -325,7 +325,7 @@ fn a_call_on_time_gives_the_files_of_v0_34_2() {
     let folder = tempfile::tempdir().unwrap();
     for seed in 1..=200 {
         let weather = weather(
-            [0, 390, 1_000, 1_300][seed as usize % 4],
+            [0, 390, 1_300, 2_000][seed as usize % 4],
             seed % 21,
             0,
             seed % 3 == 0,
@@ -367,6 +367,16 @@ fn a_call_on_time_gives_the_files_of_v0_34_2() {
     }
 }
 
+/// The late audio of one side still arrives while the other side pauses as well. To end
+/// both waits after a fixed time would put silence into the files.
+#[test]
+fn a_call_with_late_audio_that_arrives_slowly_gives_the_audio_of_v0_34_2() {
+    for seed in 1..=20 {
+        let outcome = call(seed, weather(2_000, 0, 5_000, false), 60_000, |_, _| {});
+        assert!(outcome.same, "seed {seed}: {:?}", outcome.lost);
+    }
+}
+
 #[test]
 fn an_in_person_recording_on_time_gives_the_audio_of_v0_34_2() {
     for seed in 1..=200 {
@@ -388,7 +398,7 @@ fn ninety_minutes_on_time_give_the_audio_of_v0_34_2() {
     std::thread::scope(|scope| {
         for seed in 1..=4 {
             scope.spawn(move || {
-                let weather = weather(1_300, 20, 0, seed % 2 == 0);
+                let weather = weather(2_000, 20, 0, seed % 2 == 0);
                 let outcome = call(seed, weather, LENGTH, |_, _| {});
                 println!(
                     "call {seed}: same {}, lost {:?}, held {}",
@@ -417,7 +427,7 @@ fn stalls_with_drift_measured() {
     std::thread::scope(|scope| {
         for ppms in [[0, 100], [20, 50]] {
             scope.spawn(move || {
-                for (ppm, stall_ms) in ppms.into_iter().flat_map(|ppm| [600, 1_000, 1_300].map(|stall| (ppm, stall))) {
+                for (ppm, stall_ms) in ppms.into_iter().flat_map(|ppm| [1_000, 2_000].map(|stall| (ppm, stall))) {
                     let (mut other, mut lost) = (0, 0);
                     for seed in 1..=10 {
                         let weather = Weather { ppm, ..weather(stall_ms, 10, 0, false) };
@@ -724,7 +734,7 @@ fn a_silent_recording_stops_by_itself() {
     );
 }
 
-/// The four tests below show defects of d4648a72, so they fail there.
+/// The four tests below fail on d4648a72.
 const AUDIO_THAT_IS_LATE: &str = "16000 1 16000 1 0 1000 0";
 
 /// All packets arrive, some of them a second late. The files are whole, and the log must
@@ -750,7 +760,6 @@ fn defect_late_audio_is_not_lost_in_the_log() {
 
 /// v0.34.2 keeps all of it.
 #[test]
-#[ignore = "shows a defect of d4648a72"]
 fn defect_a_call_keeps_audio_that_is_1900_ms_late() {
     let lost: usize = (1..=20)
         .map(|seed| call(seed, weather(1_900, 0, 0, false), 60_000, |_, _| {}).lost)
@@ -761,7 +770,6 @@ fn defect_a_call_keeps_audio_that_is_1900_ms_late() {
 
 /// Late audio that needs longer than `SETTLE` to arrive.
 #[test]
-#[ignore = "shows a defect of d4648a72"]
 fn defect_late_audio_that_arrives_slowly_gets_no_silence() {
     let silence: u64 = (1..=20)
         .map(|seed| in_person(seed, weather(1_900, 0, 5_000, false), 60_000).0)
@@ -770,7 +778,6 @@ fn defect_late_audio_that_arrives_slowly_gets_no_silence() {
 }
 
 #[test]
-#[ignore = "shows a defect of d4648a72"]
 fn defect_two_sides_that_pause_in_turn_are_written_during_the_call() {
     let (held, quiet_ms, ..) = blinking([(0, 200, 500), (300, 200, 500)], 600_000);
     assert!(
