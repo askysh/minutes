@@ -841,13 +841,20 @@ fn find_loop(words: &[String]) -> Option<RepetitionLoop> {
 /// [`find_repetition_loop`] defines it, comes back unchanged.
 pub fn cut_repetition_loops(text: &str) -> Option<String> {
     let mut cut = false;
+    // Whether a loop inside a word is all that this word has.
+    let mut only_loop = false;
     let mut words: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
-        let shorter = cut_loop_in_word(word);
-        cut |= shorter.is_some();
-        words.push(shorter.unwrap_or_else(|| word.to_owned()));
+        if let Some((shorter, beside)) = cut_loop_in_word(word) {
+            cut = true;
+            only_loop = beside < 2;
+            words.push(shorter);
+        } else {
+            words.push(word.to_owned());
+        }
     }
-    if cut && words.len() == 1 {
+    // Chinese or Thai has no spaces, so one word can be a whole line.
+    if words.len() == 1 && only_loop {
         return None;
     }
     loop {
@@ -892,8 +899,9 @@ fn begins_like(phrase: &[String], rest: &[String]) -> bool {
 }
 
 /// Cut a loop of up to [`WORD_LOOP_MAX_CHARS`] characters inside one word to
-/// one copy. `None` when the word has no loop.
-fn cut_loop_in_word(word: &str) -> Option<String> {
+/// one copy. Gives the shorter word and how many characters stand beside the
+/// loop, or `None` when the word has no loop.
+fn cut_loop_in_word(word: &str) -> Option<(String, usize)> {
     let chars: Vec<char> = word.chars().collect();
     if chars.len() < LOOP_MIN_WORDS || chars.iter().any(|c| c.is_numeric()) {
         return None;
@@ -912,7 +920,8 @@ fn cut_loop_in_word(word: &str) -> Option<String> {
                 if part.starts_with(rest) || rest == ['\u{FFFD}'] {
                     rest = &[];
                 }
-                return Some(chars[..first + size].iter().chain(rest).collect());
+                let shorter = chars[..first + size].iter().chain(rest).collect();
+                return Some((shorter, first + rest.len()));
             }
         }
     }
@@ -1607,6 +1616,43 @@ mod tests {
             "",
             "No, no, no, no.  That is not what I meant.",
             "We sold 5 units. We sold 6 units. We sold 7 units. We sold 8 units.",
+        ] {
+            assert_eq!(cut_repetition_loops(line).as_deref(), Some(line));
+        }
+    }
+
+    #[test]
+    fn words_that_are_joined_to_a_loop_stay() {
+        // Chinese, Japanese and Thai have no spaces, so a whole line is one
+        // word here. The words around the loop stay, as in other languages.
+        for (words, looped) in [("我们明天去公园", "好的"), ("wide", "वा")] {
+            let line = format!("{words}{}", looped.repeat(40));
+            assert_eq!(
+                cut_repetition_loops(&line),
+                Some(format!("{words}{looped}")),
+                "{line}"
+            );
+            let line = format!("{}{words}", looped.repeat(40));
+            assert_eq!(
+                cut_repetition_loops(&line),
+                Some(format!("{looped}{words}"))
+            );
+        }
+        assert_eq!(cut_repetition_loops(&"好的".repeat(40)), None);
+    }
+
+    #[test]
+    fn people_who_count_spell_or_repeat_keep_their_words() {
+        for line in [
+            "no no no no no no no no",
+            "one two three four one two three four one two three four",
+            "0 0 0 0 0 0 0 0 7 7 7 7",
+            "a a a a b b b b",
+            "it is M I S S I S S I P P I",
+            "नहीं नहीं नहीं नहीं, रुको।",
+            "हाँ हाँ हाँ हाँ हाँ हाँ",
+            "Yesssssssss, finally",
+            "wait......... what",
         ] {
             assert_eq!(cut_repetition_loops(line).as_deref(), Some(line));
         }
