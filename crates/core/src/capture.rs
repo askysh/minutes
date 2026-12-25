@@ -7274,3 +7274,7 @@ mod stem_content_tests {
 #[cfg(all(test, feature = "streaming"))]
 #[path = "capture_headset_review_tests.rs"]
 mod headset_review_tests;
+
+#[cfg(all(test, feature = "streaming"))]
+#[path = "final_review_tests.rs"]
+mod final_review_tests;
