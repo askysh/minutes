@@ -11,6 +11,9 @@
 //! In a real call that was partly on loudspeakers, the weakest quarter of a
 //! second of each echo line matched with 0.29 or more. Each other line had a
 //! part that matched with 0.12 or less.
+//!
+//! The sound also proves the opposite. When most of the line has no match, it
+//! is the user, who says the same words as the other person.
 
 use crate::audio_budget::{
     AudioWorkBudget, StreamingMonoResampler, CANONICAL_SAMPLE_RATE, MAX_CANONICAL_SAMPLES,
@@ -42,6 +45,22 @@ const QUIET_DB: f32 = 20.0;
 /// A line needs this many parts that can be heard: one second of sound.
 const MIN_PARTS: usize = 4;
 
+/// The longest line that is compared. Whisper writes lines of 30 s at most. A
+/// longer one has an end that was taken from the next line, and that can be
+/// an hour later.
+const MAX_LINE_SECS: f64 = 120.0;
+
+/// What the microphone holds in one line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Heard {
+    /// Only the sound of the system track.
+    Echo,
+    /// Mostly sound that is not in the system track.
+    User,
+    /// The sound proves neither.
+    Unsure,
+}
+
 /// The microphone samples of one line, and the system samples from
 /// [`MAX_DELAY`] before it to its end.
 pub(crate) struct LineSound {
@@ -51,13 +70,20 @@ pub(crate) struct LineSound {
 
 impl LineSound {
     /// Read `start..end` seconds of both tracks. Only this part is read, so
-    /// a long meeting does not need both tracks in memory.
+    /// a long meeting does not need both tracks in memory. A line longer than
+    /// [`MAX_LINE_SECS`] is not read, and proves nothing.
     pub(crate) fn read(
         voice: &Path,
         system: &Path,
         start: f64,
         end: f64,
     ) -> Result<Self, TranscribeError> {
+        if end - start > MAX_LINE_SECS {
+            return Ok(Self {
+                microphone: Vec::new(),
+                system: Vec::new(),
+            });
+        }
         let lead = MAX_DELAY as f64 / RATE as f64;
         let microphone = read_span(voice, start, end)?;
         let mut before = read_span(system, (start - lead).max(0.0), end)?;
@@ -71,20 +97,28 @@ impl LineSound {
         })
     }
 
-    /// Whether all that can be heard in the microphone is the system sound.
-    pub(crate) fn is_echo(&self) -> bool {
+    /// Whose sound the microphone holds.
+    pub(crate) fn heard(&self) -> Heard {
         let parts = self.audible_parts();
         if parts.len() < MIN_PARTS {
-            return false;
+            return Heard::Unsure;
         }
         // The loudest parts give the delay. When one of them is the user, the
         // line is no echo, but a noise must not hide the delay of the rest.
         let mut loudest = parts.clone();
         loudest.sort_by(|a, b| self.level(*b).total_cmp(&self.level(*a)));
-        loudest
-            .iter()
-            .take(3)
-            .any(|&part| self.every_part_matches(&parts, self.delay_of(part)))
+        let mut most = 0;
+        for &part in loudest.iter().take(3) {
+            most = most.max(self.matching_parts(&parts, self.delay_of(part)));
+            if most == parts.len() {
+                return Heard::Echo;
+            }
+        }
+        if most * 2 < parts.len() {
+            Heard::User
+        } else {
+            Heard::Unsure
+        }
     }
 
     /// The start of each part that can be heard.
@@ -113,23 +147,25 @@ impl LineSound {
             .map_or(0, |(delay, _)| delay)
     }
 
-    fn every_part_matches(&self, parts: &[usize], delay: usize) -> bool {
+    /// How many parts are a copy of the system sound at about `delay`.
+    fn matching_parts(&self, parts: &[usize], delay: usize) -> usize {
         // From the part that gave the delay the clocks drift both ways, so
         // the search starts at the first part with a wider look.
         let mut delay = delay;
         let mut reach = 4 * DELAY_STEP;
-        parts.iter().all(|&at| {
+        let mut matching = 0;
+        for &at in parts {
             let near = delay.saturating_sub(reach)..=(delay + reach).min(MAX_DELAY);
             let best = near
                 .map(|delay| (delay, self.match_at(at, delay)))
                 .max_by(|a, b| a.1.total_cmp(&b.1));
-            let Some((found, matched)) = best else {
-                return false;
-            };
-            delay = found;
-            reach = DELAY_STEP;
-            matched >= MIN_MATCH
-        })
+            if let Some((found, _)) = best.filter(|(_, matched)| *matched >= MIN_MATCH) {
+                delay = found;
+                reach = DELAY_STEP;
+                matching += 1;
+            }
+        }
+        matching
     }
 
     /// How much the part at `at` is a copy of the system sound `delay`
@@ -245,7 +281,7 @@ mod tests {
     #[test]
     fn a_copy_of_the_system_sound_is_an_echo() {
         for delay in [0, 240, 3_200] {
-            assert!(echo(delay).is_echo(), "{delay}");
+            assert_eq!(echo(delay).heard(), Heard::Echo, "{delay}");
         }
     }
 
@@ -254,19 +290,19 @@ mod tests {
         // The user speaks while the other person speaks.
         let mut line = echo(240);
         line.microphone = talk(9, 5.0);
-        assert!(!line.is_echo());
+        assert_eq!(line.heard(), Heard::User);
         // The user adds one short word to an echo, as loud as the echo.
         let mut line = echo(240);
         let quiet_part = 3 * RATE;
         line.microphone[quiet_part..quiet_part + RATE / 2].fill(0.0);
         line.system[MAX_DELAY + quiet_part - 240..][..RATE / 2].fill(0.0);
-        assert!(line.is_echo());
+        assert_eq!(line.heard(), Heard::Echo);
         add(&mut line.microphone, &talk(9, 0.4), quiet_part, 0.2);
-        assert!(!line.is_echo());
+        assert_ne!(line.heard(), Heard::Echo);
         // The user speaks over the end of an echo, four times as loud.
         let mut line = echo(240);
         add(&mut line.microphone, &talk(9, 1.0), 4 * RATE, 0.8);
-        assert!(!line.is_echo());
+        assert_ne!(line.heard(), Heard::Echo);
     }
 
     #[test]
@@ -274,18 +310,18 @@ mod tests {
         let microphone = talk(5, 5.0);
         let mut system = vec![0.0; microphone.len() + MAX_DELAY];
         add(&mut system, &microphone, MAX_DELAY + 1_800, 0.5);
-        assert!(!LineSound { microphone, system }.is_echo());
+        assert_eq!(LineSound { microphone, system }.heard(), Heard::User);
     }
 
     #[test]
     fn too_little_sound_proves_nothing() {
         let mut line = echo(240);
         line.microphone[RATE / 2..].fill(0.0);
-        assert!(!line.is_echo());
+        assert_eq!(line.heard(), Heard::Unsure);
         line.microphone.fill(0.0);
-        assert!(!line.is_echo());
+        assert_eq!(line.heard(), Heard::Unsure);
         line.microphone.clear();
-        assert!(!line.is_echo());
+        assert_eq!(line.heard(), Heard::Unsure);
     }
 
     #[test]
@@ -315,11 +351,15 @@ mod tests {
         let system = write("system.wav", 48_000, 2, 0.0);
         for (start, end) in [(0.0, 3.0), (0.2, 3.0), (4.0, 7.5), (5.0, 20.0)] {
             let line = LineSound::read(&voice, &system, start, end).unwrap();
-            assert!(line.is_echo(), "{start}..{end}");
+            assert_eq!(line.heard(), Heard::Echo, "{start}..{end}");
         }
-        assert!(!LineSound::read(&voice, &system, 9.0, 12.0)
-            .unwrap()
-            .is_echo());
+        // After the end of both tracks, and a line with an end that is an
+        // hour away: the second one must not read an hour of sound.
+        for (start, end) in [(9.0, 12.0), (0.0, 3_600.0)] {
+            let line = LineSound::read(&voice, &system, start, end).unwrap();
+            assert!(line.microphone.is_empty() && line.system.is_empty());
+            assert_eq!(line.heard(), Heard::Unsure);
+        }
         let gone = dir.path().join("gone.wav");
         assert!(LineSound::read(&voice, &gone, 0.0, 3.0).is_err());
     }
