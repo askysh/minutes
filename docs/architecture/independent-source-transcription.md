@@ -50,6 +50,15 @@ remain. Comparisons lowercase words and trim surrounding punctuation. Whole-seco
 chunk timestamps and inferred ends limit precision; this is a text heuristic,
 not proof of acoustic echo. Simultaneous near-verbatim speech can still match.
 
+A line whose times do not fit is compared by sound. Whisper can start a line
+seconds too early, and a system line can have extra words. The same share of the
+microphone words must then be in the system lines that touch the microphone
+line, and every quarter of a second that can be heard in the microphone must be
+a copy of the system track at one steady delay from 0 to 500 ms
+(`echo_sound.rs`). A word that the user adds has no match, so the line stays.
+The line also stays when the times of a line cover a sound of the user, or when
+a track cannot be read.
+
 Set `transcription.cross_source_echo_suppression = false` to retain all source
 lines, including echo duplicates. The `cross_source_echo_suppressed` counter and
 per-source diagnoses are logged during final merging. This does not perform

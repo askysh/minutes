@@ -9,6 +9,7 @@ pub(crate) mod audio_budget;
 pub mod audio_decode_worker;
 pub mod autoresearch;
 pub(crate) mod bounded_child;
+mod echo_sound;
 mod live_audio_coverage;
 /// Offline, non-authorizing checks of live source observations.
 pub mod live_source_validation;
