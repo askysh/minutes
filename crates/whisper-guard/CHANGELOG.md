@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`cut_repetition_loops(&str) -> Option<String>`** - cut each repetition loop
+  of a text to one copy of its phrase. It is for live text, where the audio
+  cannot always be decoded again. The words around a loop stay. A loop inside
+  one word is cut too. `None` means that the text is only a loop.
+
 ### Fixed
 
 - **`strip_foreign_script` no longer removes speech from bilingual calls.** Latin

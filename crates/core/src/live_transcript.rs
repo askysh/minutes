@@ -933,7 +933,9 @@ pub fn normalize_live_transcript_text(text: &str) -> Option<String> {
     if normalized_lines.is_empty() {
         None
     } else {
-        Some(normalized_lines.join(" "))
+        // Whisper can fill a whole window with one word. A reader needs the
+        // words around the loop, and one copy of what repeats.
+        whisper_guard::cut_repetition_loops(&normalized_lines.join(" "))
     }
 }
 
@@ -2442,6 +2444,39 @@ fn transcribe_with_whisper_for_live_sidecar(
         .map(|result| (result.text, result.duration_secs))
 }
 
+/// One finished utterance, with one more decode when the first one loops.
+///
+/// A small model loops most when the speech is not in the chosen language,
+/// such as English speech in a meeting that is set to Hindi. A second decode
+/// that detects the language then gives the real words in the time of one
+/// normal line. A decode with a higher temperature stops the loop too, but
+/// its words are invented, so it is not used. Without a chosen language the
+/// second decode would give the same loop.
+///
+/// `may_retry` is asked only after a loop. When it says no, or the second
+/// decode has no better text, the first text stays, and
+/// [`normalize_live_transcript_text`] cuts its loop.
+#[cfg(feature = "whisper")]
+fn decode_final_for_live_sidecar(
+    language: Option<String>,
+    may_retry: impl FnOnce() -> bool,
+    mut decode: impl FnMut(Option<String>) -> Option<(String, f64)>,
+) -> Option<(String, f64)> {
+    let loops = |text: &str| whisper_guard::cut_repetition_loops(text).as_deref() != Some(text);
+    let chosen = language.is_some();
+    let first = decode(language)?;
+    if !chosen || !loops(&first.0) || !may_retry() {
+        return Some(first);
+    }
+    let second = decode(None)
+        .filter(|(text, _)| !loops(text) && normalize_live_transcript_text(text).is_some());
+    tracing::debug!(
+        better = second.is_some(),
+        "repetition loop in a live line; decoded it again with language detection"
+    );
+    Some(second.unwrap_or(first))
+}
+
 /// Cap on finalized utterances awaiting transcription in the recording
 /// sidecar. Past this the engine is not keeping up with the meeting; holding
 /// more audio only grows latency without ever catching up, so overflow drops
@@ -2779,6 +2814,7 @@ fn transcribe_utterance_for_sidecar(
     whisper_ctx: &mut Option<whisper_rs::WhisperContext>,
     parakeet_enabled: &mut bool,
     stop_flag: &Arc<AtomicBool>,
+    others_wait: &dyn Fn() -> bool,
     timings: &mut SidecarWorkerTimings,
 ) -> Option<(String, f64)> {
     #[cfg(feature = "parakeet")]
@@ -2831,11 +2867,13 @@ fn transcribe_utterance_for_sidecar(
         },
     };
     timings.final_inference.measure(|| {
-        transcribe_with_whisper_for_live_sidecar(
-            samples,
-            ctx,
+        decode_final_for_live_sidecar(
             config.transcription.language.clone(),
-            Some(stop_flag),
+            // The live text must not fall behind.
+            || !others_wait() && !stop_flag.load(Ordering::Relaxed),
+            |language| {
+                transcribe_with_whisper_for_live_sidecar(samples, ctx, language, Some(stop_flag))
+            },
         )
     })
 }
@@ -3627,6 +3665,8 @@ fn run_sidecar_inner_mpsc(
                     }
                 }
                 let mut finals_disconnected = false;
+                // The utterance in work counts as pending too.
+                let others_wait = || counters.pending.load(Ordering::Relaxed) > 1;
                 loop {
                     let final_job = match job_rx.try_recv() {
                         Ok(samples) => Some(samples),
@@ -3653,6 +3693,7 @@ fn run_sidecar_inner_mpsc(
                             &mut whisper_ctx,
                             &mut parakeet_enabled,
                             &stop_flag,
+                            &others_wait,
                             &mut timings,
                         );
                         counters.pending.fetch_sub(1, Ordering::Relaxed);
@@ -3741,6 +3782,7 @@ fn run_sidecar_inner_mpsc(
                                 &mut whisper_ctx,
                                 &mut parakeet_enabled,
                                 &stop_flag,
+                                &others_wait,
                                 &mut timings,
                             );
                             counters.pending.fetch_sub(1, Ordering::Relaxed);
@@ -6967,6 +7009,76 @@ mod tests {
         assert_eq!(normalize_live_transcript_text("[typing]"), None);
         assert_eq!(normalize_live_transcript_text("[BLANK_AUDIO]"), None);
         assert_eq!(normalize_live_transcript_text("[Musik]"), None);
+    }
+
+    #[test]
+    fn normalize_live_transcript_text_cuts_a_repetition_loop() {
+        // Finals and drafts go through this function. A loop with nothing
+        // else in it gives no line.
+        assert_eq!(normalize_live_transcript_text(&"okay ".repeat(80)), None);
+        assert_eq!(normalize_live_transcript_text(&"ठीक है ".repeat(40)), None);
+        let line = format!("the gate opens to the left {}", "and then ".repeat(50));
+        assert_eq!(
+            normalize_live_transcript_text(&line).as_deref(),
+            Some("the gate opens to the left and then")
+        );
+        // People repeat words too.
+        let spoken = "no, no, no, no, that is the old gate";
+        assert_eq!(
+            normalize_live_transcript_text(spoken).as_deref(),
+            Some(spoken)
+        );
+    }
+
+    #[cfg(feature = "whisper")]
+    #[test]
+    fn a_looping_live_line_is_decoded_once_more_with_language_detection() {
+        // `answers` gives the text of each decode. Returns the live line and
+        // the languages that were asked for.
+        let run = |language: Option<&str>, may_retry: bool, answers: [Option<&str>; 2]| {
+            let mut asked = Vec::new();
+            let line = decode_final_for_live_sidecar(
+                language.map(String::from),
+                || may_retry,
+                |language| {
+                    asked.push(language);
+                    answers[asked.len() - 1].map(|text| (text.to_string(), 2.0))
+                },
+            );
+            let line = line.and_then(|(text, _)| normalize_live_transcript_text(&text));
+            (line, asked)
+        };
+        let chosen = || vec![Some("hi".to_string())];
+        let both = || vec![Some("hi".to_string()), None];
+        let only_loop = "तो ".repeat(60);
+        let words_and_loop = format!("बगीचा {only_loop}");
+        let real = Some("the garden looks good");
+
+        assert_eq!(
+            run(Some("hi"), true, [Some(&only_loop), real]),
+            (real.map(String::from), both())
+        );
+        // No time for a second decode: the loop is cut.
+        assert_eq!(
+            run(Some("hi"), false, [Some(&only_loop), real]),
+            (None, chosen())
+        );
+        // The second decode is not better.
+        for second in [None, Some(only_loop.as_str()), Some("[BLANK_AUDIO]")] {
+            assert_eq!(
+                run(Some("hi"), true, [Some(&words_and_loop), second]),
+                (Some("बगीचा तो".into()), both())
+            );
+        }
+        // A good first text, and a language that was already detected.
+        assert_eq!(
+            run(Some("hi"), true, [real, None]),
+            (real.map(String::from), chosen())
+        );
+        assert_eq!(
+            run(None, true, [Some(&only_loop), real]),
+            (None, vec![None])
+        );
     }
 
     #[test]

@@ -803,7 +803,10 @@ pub struct RepetitionLoop {
 ///
 /// Accepts `[m:ss] text` lines or plain text.
 pub fn find_repetition_loop(line: &str) -> Option<RepetitionLoop> {
-    let words = repetition_key(text_part(line));
+    find_loop(&repetition_key(text_part(line)))
+}
+
+fn find_loop(words: &[String]) -> Option<RepetitionLoop> {
     let max_phrase = words.len() / LOOP_MIN_REPEATS;
     for phrase_words in 1..=max_phrase {
         for first_word in 0..words.len() {
@@ -827,6 +830,99 @@ pub fn find_repetition_loop(line: &str) -> Option<RepetitionLoop> {
     }
     None
 }
+
+/// Cut each repetition loop of `text` to one copy of its phrase.
+///
+/// For live text, where the audio cannot always be decoded again. The words
+/// before and after a loop stay. When the decoder stopped in the middle of
+/// the phrase, that last part goes too. A loop can also be inside one word,
+/// as in "vavavava". `None` when the loop is all there is: one word repeated
+/// 60 times says nothing about the speech. Text without a loop, as
+/// [`find_repetition_loop`] defines it, comes back unchanged.
+pub fn cut_repetition_loops(text: &str) -> Option<String> {
+    let mut cut = false;
+    let mut words: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let shorter = cut_loop_in_word(word);
+        cut |= shorter.is_some();
+        words.push(shorter.unwrap_or_else(|| word.to_owned()));
+    }
+    if cut && words.len() == 1 {
+        return None;
+    }
+    loop {
+        // The words that count, with their place in `words`. A token that is
+        // only punctuation has no key.
+        let (places, keys): (Vec<usize>, Vec<String>) = words
+            .iter()
+            .enumerate()
+            .filter_map(|(place, word)| Some((place, repetition_key(word).pop()?)))
+            .unzip();
+        let Some(found) = find_loop(&keys) else {
+            return Some(if cut {
+                words.join(" ")
+            } else {
+                text.to_owned()
+            });
+        };
+        cut = true;
+        let phrase = &keys[found.first_word..found.first_word + found.phrase_words];
+        let mut end = found.first_word + found.phrase_words * found.repeats;
+        if begins_like(phrase, &keys[end..]) {
+            end = keys.len();
+        }
+        if found.first_word == 0 && end == keys.len() {
+            return None;
+        }
+        let place = |key: usize| places.get(key).copied().unwrap_or(words.len());
+        let gone = place(found.first_word + found.phrase_words)..place(end);
+        words.drain(gone);
+    }
+}
+
+/// Whether `rest` is the start of `phrase`. Its last word can be cut off.
+fn begins_like(phrase: &[String], rest: &[String]) -> bool {
+    let Some((last, before)) = rest.split_last() else {
+        return true;
+    };
+    phrase.starts_with(before)
+        && phrase
+            .get(before.len())
+            .is_some_and(|word| word.starts_with(last.as_str()))
+}
+
+/// Cut a loop of up to [`WORD_LOOP_MAX_CHARS`] characters inside one word to
+/// one copy. `None` when the word has no loop.
+fn cut_loop_in_word(word: &str) -> Option<String> {
+    let chars: Vec<char> = word.chars().collect();
+    if chars.len() < LOOP_MIN_WORDS || chars.iter().any(|c| c.is_numeric()) {
+        return None;
+    }
+    for first in 0..chars.len() {
+        for size in 1..=WORD_LOOP_MAX_CHARS {
+            let Some(part) = chars.get(first..first + size) else {
+                break;
+            };
+            let repeats = chars[first..]
+                .chunks_exact(size)
+                .take_while(|next| *next == part)
+                .count();
+            if repeats >= LOOP_MIN_WORDS {
+                let mut rest = &chars[first + size * repeats..];
+                if part.starts_with(rest) || rest == ['\u{FFFD}'] {
+                    rest = &[];
+                }
+                return Some(chars[..first + size].iter().chain(rest).collect());
+            }
+        }
+    }
+    None
+}
+
+/// The longest part of a word that [`cut_repetition_loops`] looks for as a
+/// loop inside the word: a syllable. It must repeat [`LOOP_MIN_WORDS`] times,
+/// more often than a person writes "hahaha".
+const WORD_LOOP_MAX_CHARS: usize = 4;
 
 /// Detect interleaved repetition patterns that escape consecutive dedup.
 ///
@@ -1423,6 +1519,97 @@ mod tests {
         assert_eq!(stats.lines_removed, 0);
         assert!(cleaned.contains("First line"));
         assert!(cleaned.contains("Third line"));
+    }
+
+    // ── cut_repetition_loops ──
+
+    #[test]
+    fn a_loop_after_real_words_keeps_the_words_and_one_copy() {
+        let line = format!("we can move it to monday {}", "and then ".repeat(60));
+        assert_eq!(
+            cut_repetition_loops(&line).as_deref(),
+            Some("we can move it to monday and then")
+        );
+        // The decoder stopped in the middle of the phrase.
+        let line = format!("Fine. {}so we", "so we wait ".repeat(12));
+        assert_eq!(
+            cut_repetition_loops(&line).as_deref(),
+            Some("Fine. so we wait")
+        );
+        // Words after the loop stay.
+        let line = format!("{}that is the plan", "okay ".repeat(40));
+        assert_eq!(
+            cut_repetition_loops(&line).as_deref(),
+            Some("okay that is the plan")
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_only_a_loop_is_dropped() {
+        for line in [
+            "तो ".repeat(200),
+            "Okay. ".repeat(40),
+            "that is it ".repeat(9),
+        ] {
+            assert_eq!(cut_repetition_loops(&line), None, "{line}");
+        }
+        let cut_off = format!("{}that is", "that is it ".repeat(9));
+        assert_eq!(cut_repetition_loops(&cut_off), None);
+    }
+
+    #[test]
+    fn a_loop_that_ends_inside_a_word_is_cut_with_that_word() {
+        // The decoder stopped inside a word, or inside a character.
+        for (word, half) in [("अगर ", "अग"), ("okay ", "ok"), ("आप ", "आ\u{FFFD}")]
+        {
+            let only_loop = format!("{}{half}", word.repeat(30));
+            assert_eq!(cut_repetition_loops(&only_loop), None, "{only_loop}");
+            let line = format!("so then {only_loop}");
+            let cut = format!("so then {}", word.trim());
+            assert_eq!(cut_repetition_loops(&line), Some(cut));
+        }
+    }
+
+    #[test]
+    fn a_loop_inside_a_word_is_cut() {
+        let line = format!("the gate is wide{}", "वा".repeat(40));
+        assert_eq!(
+            cut_repetition_loops(&line).as_deref(),
+            Some("the gate is wideवा")
+        );
+        assert_eq!(cut_repetition_loops(&"ha".repeat(50)), None);
+        assert_eq!(
+            cut_repetition_loops(&format!("ज{}", "\u{93C}".repeat(60))),
+            None
+        );
+        // People write a long sound, and numbers have many zeros.
+        for line in ["hmmmmmmm, no", "hahahahaha that is good", "1000000000 rows"] {
+            assert_eq!(cut_repetition_loops(line).as_deref(), Some(line));
+        }
+    }
+
+    #[test]
+    fn two_loops_in_one_line_are_both_cut() {
+        let line = format!(
+            "first {}then {}",
+            "we go ".repeat(20),
+            "they stay ".repeat(20)
+        );
+        assert_eq!(
+            cut_repetition_loops(&line).as_deref(),
+            Some("first we go then they stay")
+        );
+    }
+
+    #[test]
+    fn a_line_without_a_loop_is_not_changed() {
+        for line in [
+            "",
+            "No, no, no, no.  That is not what I meant.",
+            "We sold 5 units. We sold 6 units. We sold 7 units. We sold 8 units.",
+        ] {
+            assert_eq!(cut_repetition_loops(line).as_deref(), Some(line));
+        }
     }
 
     // ── find_repetition_loop ──

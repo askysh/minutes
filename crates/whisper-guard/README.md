@@ -93,6 +93,8 @@ justify deleting a real statement.
   one sentence many times inside a single segment. `find_repetition_loop` finds
   a phrase that repeats 4+ times back to back and covers 16+ words. It does not
   change the text: Minutes uses it to decode that audio again in smaller pieces.
+  For live text, `cut_repetition_loops` keeps the words around a loop and one
+  copy of the phrase.
 - **Filler-word floor.** Single trailing fillers (`Yeah.`, `Okay.`, `You.`) are
   intentionally preserved - they're often legitimate one-word closings.
   Only a 5+ run of filler at the end triggers trim. The bracketed noise tokens
