@@ -73,7 +73,7 @@ pub const GROUP_PAUSE_SAMPLES: usize = RATE;
 /// Change when grouping, the line timing or a retry changes in a way that the
 /// values in [`strategy_id`] do not show. Checkpoint spans made with another
 /// strategy are then rejected and decoded again.
-const GROUPED_STRATEGY_VERSION: u32 = 5;
+const GROUPED_STRATEGY_VERSION: u32 = 6;
 
 /// The pause that a group keeps between two chunks that are `gap` samples
 /// apart.
@@ -538,13 +538,17 @@ impl Repair {
             return;
         }
         for (line, kept) in self.call.lines.iter().zip(&mut self.kept) {
-            let goes = line.chunk == chunk
-                || (line.holds.contains(&chunk) && may_repeat(&line.text, &text));
+            // A line with no other words, that only touches this chunk, is
+            // from the chunk that it starts in: "Purple", and "Purple" again.
+            let all_words = has_all_words_of(&text, &line.text);
+            let holds = if all_words { &line.fills } else { &line.holds };
+            let goes =
+                line.chunk == chunk || (holds.contains(&chunk) && may_repeat(&line.text, &text));
             if *kept && goes {
                 *kept = false;
                 // One missing word can be the reply in the next chunk. A word
                 // that was only heard in another way costs a decoder call.
-                if !has_all_words_of(&text, &line.text) {
+                if !all_words {
                     self.wanted.extend(&line.holds);
                 }
             }
@@ -616,7 +620,8 @@ fn joined_text(lines: &[PlacedLine]) -> String {
 /// then, and the retry must have enough of them: "you" is what a small model
 /// writes for a noise. A wrong yes costs a decoder call, because the other
 /// chunks of the line are heard again too. So one word is enough where the
-/// line runs from one chunk into the other, as in "Is it green? Yes."
+/// line runs from one chunk into the other, as in "Is it green? Yes." One word
+/// that is the whole line proves nothing: people say "purple" twice.
 fn may_repeat(line: &str, retry: &str) -> bool {
     let (a, b) = (normalized_words(line), normalized_words(retry));
     if is_latin(line) != is_latin(retry) {
@@ -625,7 +630,7 @@ fn may_repeat(line: &str, retry: &str) -> bool {
     let runs_into = |a: &[String], b: &[String]| {
         (1..=a.len().min(b.len())).any(|words| a[a.len() - words..] == b[..words])
     };
-    shares_words(line, retry) || runs_into(&a, &b) || runs_into(&b, &a)
+    shares_words(line, retry) || a.len() > 1 && (runs_into(&a, &b) || runs_into(&b, &a))
 }
 
 /// Whether two texts in one script share so many words that one repeats the
@@ -726,8 +731,11 @@ struct PlacedLine {
     chunk: usize,
     /// The index of the speech stretch of the call that the line starts in.
     stretch: Option<usize>,
-    /// The chunks of the call that the line has speech of, in order.
+    /// The chunks of the call that the line has speech of, in order. A touch
+    /// is enough.
     holds: Vec<usize>,
+    /// The chunks of `holds` that the line has more than a touch of.
+    fills: Vec<usize>,
     text: String,
 }
 
@@ -812,6 +820,7 @@ impl DecodedCall {
                 chunk: *chunk,
                 stretch,
                 holds: vec![*chunk],
+                fills: vec![*chunk],
                 text: words[from..to].join(" "),
             });
         }
@@ -866,26 +875,28 @@ fn decode_chunks(
                     .rposition(|&(start, _)| start as f64 <= at)
                     .unwrap_or(0),
             };
-            let mut holds: Vec<usize> = out
-                .stretches
-                .iter()
-                .filter(|stretch| {
-                    // A line that ends with "yes" has little of the next
-                    // stretch. The stretch is known to one window.
-                    let window = crate::transcribe::VAD_WINDOW_SAMPLES;
-                    let enough = window.min((stretch.end - stretch.start) / 2);
+            let chunks_with = |enough: usize| {
+                let has = |stretch: &&Stretch| {
+                    let enough = enough.min((stretch.end - stretch.start) / 2);
                     held_samples(stretch, &runs, &segment) >= enough as f64
-                })
-                .map(|stretch| stretch.chunk)
-                .chain([chunk])
-                .collect();
-            holds.sort_unstable();
-            holds.dedup();
+                };
+                let held = out.stretches.iter().filter(has);
+                let mut chunks: Vec<usize> =
+                    held.map(|stretch| stretch.chunk).chain([chunk]).collect();
+                chunks.sort_unstable();
+                chunks.dedup();
+                chunks
+            };
+            // A line that ends with "yes" has little of the next stretch. The
+            // stretch is known to one window.
+            let holds = chunks_with(crate::transcribe::VAD_WINDOW_SAMPLES);
+            let fills = chunks_with(SPEECH_START_MIN_SAMPLES);
             PlacedLine {
                 at,
                 chunk,
                 stretch,
                 holds,
+                fills,
                 text: segment.text,
             }
         })
@@ -2139,6 +2150,34 @@ mod tests {
                 "[0:15] Then we order the paint.".into(),
             ]
         );
+    }
+
+    #[test]
+    fn a_word_that_is_said_again_in_the_next_chunk_stays() {
+        // The first chunk is one stretch with two lines. The second line ends
+        // just inside the next chunk, which has the same word and no line.
+        for word in ["Purple.", "Not yet."] {
+            let (lines, calls) = decode_scripted(
+                &[(1.0, 4.0), (7.0, 2.0), (12.0, 3.0)],
+                &[
+                    (0.0, 3.0, "Is the gate open now?"),
+                    (3.0, 5.1, word),
+                    (8.0, 11.0, "Then we order the paint."),
+                ],
+                &["", word, ""],
+            );
+            assert_eq!(
+                lines,
+                vec![
+                    "[0:01] Is the gate open now?".to_string(),
+                    format!("[0:04] {word}"),
+                    format!("[0:07] {word}"),
+                    "[0:12] Then we order the paint.".into(),
+                ]
+            );
+            // The first chunk is not decoded again.
+            assert_eq!(calls, 2);
+        }
     }
 
     #[test]
