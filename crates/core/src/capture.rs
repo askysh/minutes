@@ -11,8 +11,8 @@ use crate::background_open::BackgroundOpen;
 #[cfg(feature = "streaming")]
 use crate::microphone_clock::CHUNK_AGE;
 use crate::microphone_recovery::{
-    stand_in, Microphone, MicrophoneRecovery, MicrophoneSource, Side, BREAK, NO_FIRST_AUDIO,
-    PATIENCE,
+    stand_in, Microphone, MicrophoneRecovery, MicrophoneSource, Side, Silence, BREAK,
+    NO_FIRST_AUDIO, PATIENCE,
 };
 use crate::stream_pace::Pace;
 #[cfg(feature = "streaming")]
@@ -1057,6 +1057,8 @@ struct CaptureWriteQueue {
     samples: crossbeam_queue::ArrayQueue<f32>,
     /// Each silence: how many samples go before it, and its length.
     silences: crossbeam_queue::ArrayQueue<(u64, u64)>,
+    /// The silences for audio that pauses have lost. The callback writes no log.
+    lost: crossbeam_queue::ArrayQueue<Silence>,
     /// The samples from this number on wait, see `stream_pace`.
     wait_from: std::sync::atomic::AtomicU64,
     finished: AtomicBool,
@@ -1102,6 +1104,7 @@ impl CaptureWriteQueue {
         Self {
             samples: crossbeam_queue::ArrayQueue::new(capacity),
             silences: crossbeam_queue::ArrayQueue::new(CAPTURE_WRITE_QUEUE_SILENCES),
+            lost: crossbeam_queue::ArrayQueue::new(CAPTURE_WRITE_QUEUE_SILENCES),
             wait_from: std::sync::atomic::AtomicU64::new(u64::MAX),
             finished: AtomicBool::new(false),
             overrun: AtomicBool::new(false),
@@ -1138,17 +1141,24 @@ impl CaptureWriteQueue {
 
     /// Puts the silence in its place before the audio that waited for it.
     fn end_wait(&self, count: &mut CaptureCount, now: f64) {
-        let Some(offset) = count.pace.settle() else {
+        let Some((offset, after)) = count.pace.settle() else {
             return;
         };
         let lost = offset - count.pace.offset().unwrap_or(offset);
-        let lost = match std::mem::take(&mut count.joins) {
+        let joins = std::mem::take(&mut count.joins);
+        let lost = match joins {
             true => lost.max(0.0),
             false if lost >= LOST => lost,
             false => 0.0,
         };
         if lost > 0.0 {
             self.push_silence(count, self.wait_from.load(Ordering::Relaxed), lost);
+            // The recovery writes down what is lost before another microphone joins.
+            if let Some(after) = after.filter(|_| !joins) {
+                let after = std::time::Duration::from_secs_f64(count.slept + after);
+                let lost = std::time::Duration::from_secs_f64(lost);
+                let _ = self.lost.push((self.started + after, lost));
+            }
         }
         count.pace.go_on(offset - lost, now);
         self.wait_from.store(u64::MAX, Ordering::Release);
@@ -1604,6 +1614,7 @@ fn follow_microphones(
         // Start the first attempt now, and not in the next round of the loop.
         recovery.poll(input, queue.started, Instant::now());
     }
+    log_lost_audio(recovery, queue);
     // The first packet of the next microphone is a little older than now.
     let recent = Instant::now().checked_sub(std::time::Duration::from_millis(200));
     let recent = recent.unwrap_or(queue.started);
@@ -1621,6 +1632,10 @@ fn follow_microphones(
         Some(_) => {}
     }
     false
+}
+
+fn log_lost_audio(recovery: &MicrophoneRecovery<OnlyMicrophones>, queue: &CaptureWriteQueue) {
+    std::iter::from_fn(|| queue.lost.pop()).for_each(|lost| recovery.log_silence(lost));
 }
 
 fn sent_no_audio(device: &str) -> CaptureError {
@@ -2060,6 +2075,8 @@ struct PendingSourceSlots {
     /// The audio goes into whole slots, so it is this much later than its place, in
     /// seconds. The next side to join must not add its own part to that.
     error: f64,
+    /// The silences for audio that pauses have lost, for the log.
+    lost: Vec<Silence>,
 }
 
 /// Seconds of one mixer slot.
@@ -2205,8 +2222,9 @@ impl DualSourceSlots {
     /// Finds the place of a side that paused or that is new.
     fn end_wait(&mut self, sides: Sides) {
         let by_clock = self.clock_offset();
+        let started = self.by_time;
         let [side, other] = sides(self);
-        let Some(offset) = side.pace.settle() else {
+        let Some((offset, after)) = side.pace.settle() else {
             return;
         };
         let now = side.pace.heard().unwrap_or_default();
@@ -2223,6 +2241,13 @@ impl DualSourceSlots {
             side.shift = (side.shift as f64 + slots) as u64;
             side.error = offset - place + error;
             side.pace.go_on(offset, now);
+            // The recovery writes down what is lost before another device joins.
+            let paused = started.zip(after).filter(|_| !joins && slots > 0.0);
+            if let Some((started, after)) = paused {
+                let after = std::time::Duration::from_secs_f64(after.max(0.0));
+                let lost = std::time::Duration::from_secs_f64(slots * SLOT);
+                side.lost.push((started + after, lost));
+            }
         }
         for chunk in std::mem::take(&mut side.waiting) {
             self.place(chunk, sides);
@@ -2326,6 +2351,7 @@ impl DualSourceSlots {
         if let Some(retired) = retired {
             retired.stop();
             self.drain(&retired.receiver, &crossbeam_channel::never(), is_mic_muted);
+            self.voice.lost.extend(retired.take_lost());
         }
         self.end_wait(VOICE);
         self.voice_missing = origin.is_none();
@@ -2807,6 +2833,20 @@ impl MicrophoneSource for CallSource {
     }
 }
 
+#[cfg(feature = "streaming")]
+fn log_lost_audio_of_a_call(
+    slots: &mut DualSourceSlots,
+    voice: &Option<AudioStream>,
+    microphone: &MicrophoneRecovery<CallMicrophones>,
+    call_side: &MicrophoneRecovery<CallSource>,
+) {
+    let voice = voice.iter().flat_map(AudioStream::take_lost);
+    let voice = slots.voice.lost.drain(..).chain(voice);
+    voice.for_each(|lost| microphone.log_silence(lost));
+    let call = slots.system.lost.drain(..);
+    call.for_each(|lost| call_side.log_silence(lost));
+}
+
 /// Say it in the terminal, in the trace, and in the log file. The desktop app has
 /// only the log file.
 pub(crate) fn report_capture(step: &str, message: &str) {
@@ -3091,11 +3131,13 @@ fn record_to_wav_dual_source(
 
         let complete = slots.complete_slot(Instant::now(), false);
         slots.flush_through(complete, &mut writers, &live_tx, &mut slot_stats)?;
+        log_lost_audio_of_a_call(&mut slots, &voice_stream, &microphone, &call_recovery);
     }
 
     // Final flush: write any remaining slots (pad with silence for missing sources)
     let complete = slots.complete_slot(Instant::now(), true);
     slots.flush_through(complete, &mut writers, &live_tx, &mut slot_stats)?;
+    log_lost_audio_of_a_call(&mut slots, &voice_stream, &microphone, &call_recovery);
 
     // Stop optional recognition before publication. Keep OS teardown after
     // mixed WAV/stem sealing, just as in the single-source capture path.
@@ -3475,6 +3517,7 @@ pub fn record_to_wav_with_lifecycle(
     stop_flag.store(true, Ordering::Release);
     let has_audio = writer_pump.queue.has_audio();
     let finalized = writer_pump.finish();
+    log_lost_audio(&recovery, &writer_pump.queue);
     retire_capture_resource(input);
     finalized?;
     let total_samples = sample_count.load(Ordering::Relaxed);

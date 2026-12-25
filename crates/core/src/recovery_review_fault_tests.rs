@@ -641,6 +641,14 @@ mod mixer {
         assert!(lost.is_empty(), "{lost:?}");
     }
 
+    /// The next sound begins a second later. The file has silence between the two, and
+    /// nothing was lost.
+    #[test]
+    fn the_time_between_two_sounds_is_no_lost_part() {
+        let lost = lost_by_a_tap("the_time_between_two_sounds", 1_300, 2_200);
+        assert!(lost.is_empty(), "{lost:?}");
+    }
+
     /// It stops for a second while something plays. This is no silence of the call.
     #[test]
     fn a_short_pause_of_the_tap_is_in_the_log() {
@@ -650,7 +658,7 @@ mod mixer {
     }
 
     /// The seconds of each lost part in the log. The tap sends packets until 1.2 s, and
-    /// again from `sends_again` on. Another app plays until `plays_until`.
+    /// again from `sends_again` on. Another app plays until `plays_until`, and then too.
     fn lost_by_a_tap(test: &str, plays_until: u64, sends_again: u64) -> Vec<f64> {
         let name = std::thread::current().name().unwrap().to_string();
         if std::env::var("REVIEW_LOG").as_deref() != Ok(test) {
@@ -679,13 +687,33 @@ mod mixer {
         let mut current = Some(side);
         let mut recovery = MicrophoneRecovery::new(Nothing, Instant::now());
         let begin = Instant::now();
+        let mut slots = DualSourceSlots {
+            by_time: Some(begin),
+            ..Default::default()
+        };
+        let mut chunks = 0;
         while begin.elapsed() < Duration::from_millis(3_000) {
             let ms = begin.elapsed().as_millis() as u64;
             if !(1_200..sends_again).contains(&ms) {
                 packets.store(ms / 10, Ordering::SeqCst);
+                let pause = if ms < 1_200 { 0 } else { sends_again - 1_200 };
+                while (chunks + 1) * 100 <= ms - pause {
+                    slots.queue_system(AudioChunk {
+                        samples: vec![0.5; 1_600],
+                        rms: 0.5,
+                        timestamp: Instant::now(),
+                        index: chunks,
+                        source: SourceRole::Default,
+                    });
+                    chunks += 1;
+                }
             }
-            PLAYS.store(ms < plays_until, Ordering::SeqCst);
+            PLAYS.store(ms < plays_until || ms >= sends_again, Ordering::SeqCst);
             recovery.poll(&mut current, begin, Instant::now());
+            slots.complete_slot(Instant::now(), false);
+            for lost in slots.system.lost.drain(..) {
+                recovery.log_silence(lost);
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(current.is_some());

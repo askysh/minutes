@@ -27,6 +27,8 @@ struct Waiting {
     since: f64,
     /// The offset at `since`. Late audio can arrive in many small steps.
     offset_then: f64,
+    /// When the last audio before the pause came.
+    after: Option<f64>,
 }
 
 impl Default for Pace {
@@ -70,6 +72,7 @@ impl Pace {
             offset: f64::INFINITY,
             since: at,
             offset_then: f64::INFINITY,
+            after: self.heard,
         });
     }
 
@@ -103,9 +106,10 @@ impl Pace {
         waiting.is_some_and(|waiting| now - waiting.since >= SETTLE)
     }
 
-    /// Ends the wait. Returns the clock minus the count after the pause.
-    pub(crate) fn settle(&mut self) -> Option<f64> {
-        let offset = self.waiting.take()?.offset;
-        offset.is_finite().then_some(offset)
+    /// Ends the wait. Returns the clock minus the count after the pause, and when the
+    /// pause began.
+    pub(crate) fn settle(&mut self) -> Option<(f64, Option<f64>)> {
+        let Waiting { offset, after, .. } = self.waiting.take()?;
+        offset.is_finite().then_some((offset, after))
     }
 }

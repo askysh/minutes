@@ -6,6 +6,7 @@
 //! minute. The lost audio cannot come back. This type says how much silence must
 //! take its place, and it waits for a pause so that no word is cut.
 
+use crate::microphone_recovery::Silence;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,8 @@ pub(crate) struct MicrophoneClock {
     /// The audio after a pause. The part that is late arrives all at once.
     held: Vec<f32>,
     waiting: Option<Waiting>,
+    /// The last silence for audio that a pause has lost.
+    lost: Option<Silence>,
 }
 
 struct Waiting {
@@ -65,6 +68,8 @@ struct Waiting {
     /// can arrive in many small steps.
     least: i64,
     least_then: i64,
+    /// When the last audio before the pause came.
+    after: Instant,
 }
 
 impl MicrophoneClock {
@@ -78,7 +83,14 @@ impl MicrophoneClock {
             stalled_early: false,
             held: Vec::with_capacity(SAMPLES_PER_SECOND as usize),
             waiting: None,
+            lost: None,
         }
+    }
+
+    /// The silence that went in since the last call, in place of audio that a pause has
+    /// lost.
+    pub(crate) fn take_lost(&mut self) -> Option<Silence> {
+        self.lost.take()
     }
 
     /// Writes `samples`, which arrived now, and silence in place of the audio that is lost.
@@ -100,6 +112,7 @@ impl MicrophoneClock {
                 since: now,
                 least: i64::MAX,
                 least_then: i64::MAX,
+                after: last,
             });
         }
         if self.waiting.is_none() {
@@ -128,10 +141,14 @@ impl MicrophoneClock {
     }
 
     fn end_wait(&mut self, now: Instant, write: &mut impl FnMut(&[f32], Instant)) {
-        let Some(Waiting { least, .. }) = self.waiting.take() else {
+        let Some(Waiting { least, after, .. }) = self.waiting.take() else {
             return;
         };
         let missing = if least >= NOTICEABLE { least } else { 0 };
+        if missing > 0 {
+            let length = Duration::from_micros(missing as u64 * 1_000_000 / 16_000);
+            self.lost = Some((after, length));
+        }
         self.written += missing + self.held.len() as i64;
         self.behind.clear();
         let origin = self.origin(now);
@@ -363,6 +380,7 @@ mod tests {
             }
             assert_eq!(microphone.inserted, [], "{step} ms between two packets");
             assert_eq!(microphone.written, 2_900 * 160);
+            assert_eq!(microphone.clock.take_lost(), None);
         }
     }
 
@@ -374,6 +392,9 @@ mod tests {
         }
         // What came after the break waited for a moment.
         assert_eq!(microphone.inserted, [(5_260, 2_000)]);
+        let began = microphone.start + Duration::from_millis(3_000);
+        let lost = Some((began, Duration::from_millis(2_000)));
+        assert_eq!(microphone.clock.take_lost(), lost, "for the log");
         assert_eq!(microphone.behind_ms(10_000), 0);
     }
 

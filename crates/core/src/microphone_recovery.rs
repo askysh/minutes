@@ -141,6 +141,9 @@ pub(crate) fn log_lost_part(
     .ok();
 }
 
+/// Silence that a file has in place of lost audio: when it begins, and its length.
+pub(crate) type Silence = (Instant, Duration);
+
 /// The time of day at `at`, which is not later than `now`.
 fn time_of_day(at: Instant, now: Instant) -> DateTime<Local> {
     Local::now() - now.saturating_duration_since(at)
@@ -196,6 +199,8 @@ pub(crate) struct MicrophoneRecovery<S: MicrophoneSource> {
     preferred: Option<cpal::DeviceId>,
     /// The packets of the microphone in use, and when their number last changed.
     heard: (u64, Instant),
+    /// When the device in use last sent nothing without a fault.
+    rested: Option<Instant>,
     opened: Instant,
     proven: bool,
     polled: Instant,
@@ -215,6 +220,7 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
             asking: BackgroundOpen::new(),
             preferred: None,
             heard: (0, now),
+            rested: None,
             opened: now,
             proven: false,
             polled: now,
@@ -397,12 +403,8 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
         // Nothing arrives while the computer sleeps, and that is no fault.
         let slept = now.saturating_duration_since(self.polled) >= NO_AUDIO;
         let rests = packets == self.heard.0 && microphone.rests();
-        // At the last poll there was still nothing new, so this much is no jitter.
-        let (heard, last_audio) = self.heard;
-        let silent = self.polled.saturating_duration_since(last_audio);
-        if !slept && packets != heard && heard != 0 && silent >= BREAK {
-            let from = time_of_day(last_audio, now);
-            log_lost_part(self.source.side(), from, Local::now(), None);
+        if rests {
+            self.rested = Some(now);
         }
         self.polled = now;
         if slept || rests || packets != self.heard.0 {
@@ -448,6 +450,20 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
         if let Some(from) = self.lost_since.take_if(|_| slept) {
             log_lost_part(self.source.side(), from, before, None);
             self.lost_since = Some(now);
+        }
+    }
+
+    /// Writes down that a pause of the device in use has lost audio. Only what fills the
+    /// files knows this, because audio that is late is not lost.
+    pub(crate) fn log_silence(&self, (from, length): Silence) {
+        let (now, end) = (Instant::now(), from + length);
+        // Nothing was lost before the end of a rest, and less than this is its jitter.
+        let rested = self.rested.filter(|rested| *rested > from);
+        let from = rested.unwrap_or(from);
+        let length = end.saturating_duration_since(from);
+        if rested.is_none() || length >= BREAK {
+            let from = time_of_day(from, now);
+            log_lost_part(self.source.side(), from, from + length, None);
         }
     }
 

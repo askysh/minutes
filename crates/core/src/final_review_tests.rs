@@ -740,7 +740,6 @@ const AUDIO_THAT_IS_LATE: &str = "16000 1 16000 1 0 1000 0";
 /// All packets arrive, some of them a second late. The files are whole, and the log must
 /// not say that a part of them is silent.
 #[test]
-#[ignore = "shows a defect of d4648a72"]
 fn defect_late_audio_is_not_lost_in_the_log() {
     for kind in ["in-person", "call"] {
         let report = recovery_review_tests::run_reporting(&format!("{kind} {AUDIO_THAT_IS_LATE}"));

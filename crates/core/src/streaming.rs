@@ -1,5 +1,6 @@
 use crate::error::CaptureError;
 use crate::microphone_clock::MicrophoneClock;
+use crate::microphone_recovery::Silence;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -258,6 +259,8 @@ pub struct AudioStream {
     packets: Arc<AtomicU64>,
     /// The time of the first sample.
     first_sample: Arc<OnceLock<Instant>>,
+    /// The silences for audio that pauses have lost. The callback writes no log.
+    lost: Arc<crossbeam_queue::ArrayQueue<Silence>>,
 }
 
 impl AudioStream {
@@ -300,6 +303,9 @@ impl AudioStream {
         let first_sample = Arc::new(OnceLock::new());
         let began = Arc::clone(&first_sample);
 
+        let lost = Arc::new(crossbeam_queue::ArrayQueue::new(64));
+        let silences = Arc::clone(&lost);
+
         let mut accumulator = ChunkAccumulator::new();
 
         let (stream, device_name, config) = crate::resample::build_resampled_input_stream(
@@ -328,9 +334,14 @@ impl AudioStream {
                 };
                 match &mut clock {
                     None => write(resampled, None),
-                    Some(clock) => clock.push(resampled, now, |samples, origin| {
-                        write(samples, Some(origin));
-                    }),
+                    Some(clock) => {
+                        clock.push(resampled, now, |samples, origin| {
+                            write(samples, Some(origin));
+                        });
+                        if let Some(lost) = clock.take_lost() {
+                            let _ = silences.push(lost);
+                        }
+                    }
                 }
             },
         )?;
@@ -348,7 +359,13 @@ impl AudioStream {
             device_id: cpal::traits::DeviceTrait::id(device).ok(),
             packets,
             first_sample,
+            lost,
         })
+    }
+
+    /// The silences since the last call, in place of audio that pauses have lost.
+    pub(crate) fn take_lost(&self) -> impl Iterator<Item = Silence> + '_ {
+        std::iter::from_fn(|| self.lost.pop())
     }
 
     /// Returns true if the audio stream has encountered an error.
