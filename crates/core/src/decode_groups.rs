@@ -73,7 +73,7 @@ pub const GROUP_PAUSE_SAMPLES: usize = RATE;
 /// Change when grouping, the line timing or a retry changes in a way that the
 /// values in [`strategy_id`] do not show. Checkpoint spans made with another
 /// strategy are then rejected and decoded again.
-const GROUPED_STRATEGY_VERSION: u32 = 4;
+const GROUPED_STRATEGY_VERSION: u32 = 5;
 
 /// The pause that a group keeps between two chunks that are `gap` samples
 /// apart.
@@ -542,7 +542,9 @@ impl Repair {
                 || (line.holds.contains(&chunk) && may_repeat(&line.text, &text));
             if *kept && goes {
                 *kept = false;
-                if !has_words_of(&text, &line.text) {
+                // One missing word can be the reply in the next chunk. A word
+                // that was only heard in another way costs a decoder call.
+                if !has_all_words_of(&text, &line.text) {
                     self.wanted.extend(&line.holds);
                 }
             }
@@ -551,28 +553,41 @@ impl Repair {
 
     /// The lines of the group, in order.
     fn into_lines(mut self) -> Vec<PlacedLine> {
-        // A line went, and one of its chunks gave no words alone. When the
-        // retries do not have the words of the line, the line comes back in
-        // place of the retried lines that repeat it. Retried lines in another
-        // script stay beside it, because nothing shows that they repeat it.
+        // A line went, and one of its chunks gave no words alone. The words
+        // of the line that no retry has come back at the place of that chunk. When the
+        // words of the line are then still not there, the whole line comes
+        // back in place of the retried lines that repeat it. Retried lines in
+        // another script stay beside it, because nothing shows that they
+        // repeat it.
+        let mut back = Vec::new();
         for (line, kept) in self.call.lines.iter().zip(&mut self.kept) {
             if *kept {
                 continue;
             }
-            let texts: Vec<String> = line
+            let mut texts: BTreeMap<usize, String> = line
                 .holds
                 .iter()
-                .filter_map(|chunk| self.alone.get(chunk))
-                .map(|lines| joined_text(lines))
+                .filter_map(|chunk| Some((*chunk, joined_text(self.alone.get(chunk)?))))
                 .collect();
             let empty = |text: &String| normalized_words(text).is_empty();
-            if texts.iter().any(empty) && !stands_for(&texts.join(" "), &line.text) {
+            if !texts.values().any(empty) {
+                continue;
+            }
+            let unheard = self.call.unheard_words(line, &texts);
+            for words in &unheard {
+                texts.insert(words.chunk, words.text.clone());
+            }
+            let texts: Vec<String> = texts.into_values().collect();
+            if stands_for(&texts.join(" "), &line.text) {
+                back.extend(unheard);
+            } else {
                 *kept = true;
                 for chunk in &line.holds {
                     if let Some(lines) = self.alone.get_mut(chunk) {
                         lines.retain(|one| {
                             is_latin(&line.text) != is_latin(&one.text)
-                                || !may_repeat(&line.text, &one.text)
+                                || !shares_words(&line.text, &one.text)
+                                || !has_words_of(&line.text, &one.text)
                         });
                     }
                 }
@@ -582,6 +597,7 @@ impl Repair {
         let mut lines: Vec<PlacedLine> = kept
             .filter_map(|(line, kept)| kept.then_some(line))
             .chain(self.alone.into_values().flatten())
+            .chain(back)
             .collect();
         // Stable: lines of one chunk that start together keep their order.
         lines.sort_by(|a, b| a.chunk.cmp(&b.chunk).then(a.at.total_cmp(&b.at)));
@@ -599,12 +615,23 @@ fn joined_text(lines: &[PlacedLine]) -> String {
 /// can come out in another script than its group. Words cannot be compared
 /// then, and the retry must have enough of them: "you" is what a small model
 /// writes for a noise. A wrong yes costs a decoder call, because the other
-/// chunks of the line are heard again too.
+/// chunks of the line are heard again too. So one word is enough where the
+/// line runs from one chunk into the other, as in "Is it green? Yes."
 fn may_repeat(line: &str, retry: &str) -> bool {
     let (a, b) = (normalized_words(line), normalized_words(retry));
     if is_latin(line) != is_latin(retry) {
         return b.len() >= REPEAT_MIN_WORDS && b.len() * 4 >= a.len();
     }
+    let runs_into = |a: &[String], b: &[String]| {
+        (1..=a.len().min(b.len())).any(|words| a[a.len() - words..] == b[..words])
+    };
+    shares_words(line, retry) || runs_into(&a, &b) || runs_into(&b, &a)
+}
+
+/// Whether two texts in one script share so many words that one repeats the
+/// other. See [`REPEAT_MIN_WORDS`].
+fn shares_words(a: &str, b: &str) -> bool {
+    let (a, b) = (normalized_words(a), normalized_words(b));
     let shorter = a.len().min(b.len());
     let run = longest_run(&a, &b);
     let in_order = words_in_order(&a, &b);
@@ -618,6 +645,12 @@ fn may_repeat(line: &str, retry: &str) -> bool {
 fn has_words_of(text: &str, line: &str) -> bool {
     let (text, line) = (normalized_words(text), normalized_words(line));
     words_in_order(&line, &text) * 4 >= line.len() * 3
+}
+
+/// Whether `text` has every word of `line`, in order.
+fn has_all_words_of(text: &str, line: &str) -> bool {
+    let (text, line) = (normalized_words(text), normalized_words(line));
+    words_in_order(&line, &text) == line.len()
 }
 
 /// Whether the retries can stand for a line that went. Words in another
@@ -715,6 +748,76 @@ struct DecodedCall {
 }
 
 impl DecodedCall {
+    /// The words of `line` that no retry has, at the place of a chunk where
+    /// the retry found no words: there the group heard more. `retries` has the
+    /// text of each retried chunk of the line. When the retry beside that
+    /// chunk has as many other words there, it heard the same speech in
+    /// another way. Nothing when the retries share no word with the line.
+    fn unheard_words(
+        &self,
+        line: &PlacedLine,
+        retries: &BTreeMap<usize, String>,
+    ) -> Vec<PlacedLine> {
+        let (words, keys): (Vec<&str>, Vec<String>) = line
+            .text
+            .split_whitespace()
+            .filter_map(|word| Some((word, normalized_words(word).pop()?)))
+            .unzip();
+        let texts: Vec<(usize, Vec<String>)> = retries
+            .iter()
+            .map(|(chunk, text)| (*chunk, normalized_words(text)))
+            .collect();
+        let heard = |texts: &[(usize, Vec<String>)]| -> Vec<String> {
+            texts.iter().flat_map(|(_, text)| text.clone()).collect()
+        };
+        let mut out = Vec::new();
+        for (index, (chunk, text)) in texts.iter().enumerate() {
+            // Chunks without words side by side count as one.
+            if !text.is_empty() || index > 0 && texts[index - 1].1.is_empty() {
+                continue;
+            }
+            let (left, right) = (heard(&texts[..index]), heard(&texts[index..]));
+            // The words before `from` are in the retries before the chunk, and
+            // the words from `to` are in the retries after it.
+            let before: Vec<usize> = (0..=keys.len())
+                .map(|at| words_in_order(&keys[..at], &left))
+                .collect();
+            let after: Vec<usize> = (0..=keys.len())
+                .map(|at| words_in_order(&keys[at..], &right))
+                .collect();
+            let places =
+                (0..=keys.len()).flat_map(|from| (from..=keys.len()).map(move |to| (from, to)));
+            let Some((from, to)) =
+                places.max_by_key(|&(from, to)| (before[from] + after[to], to - from))
+            else {
+                continue;
+            };
+            if before[from] + after[to] == 0 {
+                continue;
+            }
+            let other_left = (0..=left.len())
+                .rev()
+                .find(|n| words_in_order(&keys[..from], &left[..left.len() - n]) == before[from])
+                .filter(|_| before[from] > 0);
+            let other_right = (0..=right.len())
+                .rev()
+                .find(|&n| words_in_order(&keys[to..], &right[n..]) == after[to])
+                .filter(|_| after[to] > 0);
+            if to - from <= other_left.unwrap_or(0) + other_right.unwrap_or(0) {
+                continue;
+            }
+            let stretch = self.stretches.iter().position(|one| one.chunk == *chunk);
+            out.push(PlacedLine {
+                at: stretch.map_or(line.at, |index| self.stretches[index].start as f64),
+                chunk: *chunk,
+                stretch,
+                holds: vec![*chunk],
+                text: words[from..to].join(" "),
+            });
+        }
+        out
+    }
+
     fn into_lines(self, clock_offset: usize) -> ChunkLines {
         ChunkLines {
             lines: self
@@ -767,7 +870,10 @@ fn decode_chunks(
                 .stretches
                 .iter()
                 .filter(|stretch| {
-                    let enough = SPEECH_START_MIN_SAMPLES.min((stretch.end - stretch.start) / 2);
+                    // A line that ends with "yes" has little of the next
+                    // stretch. The stretch is known to one window.
+                    let window = crate::transcribe::VAD_WINDOW_SAMPLES;
+                    let enough = window.min((stretch.end - stretch.start) / 2);
                     held_samples(stretch, &runs, &segment) >= enough as f64
                 })
                 .map(|stretch| stretch.chunk)
@@ -1769,16 +1875,24 @@ mod tests {
         let bursts = [(1.0, 3.0), (6.0, 2.0), (12.0, 3.0)];
         let both = "The fence needs a new gate. Ravi has the drawing.";
         let group = [(0.0, 6.0, both), (7.2, 11.0, "Then we order the paint.")];
-        for alone in [["", "Ravi has the drawing.", ""], ["", "", ""]] {
-            let (lines, _) = decode_scripted(&bursts, &group, &alone);
-            assert_eq!(
-                lines,
-                vec![
-                    format!("[0:01] {both}"),
-                    "[0:12] Then we order the paint.".into()
-                ]
-            );
-        }
+        let (lines, _) = decode_scripted(&bursts, &group, &["", "", ""]);
+        assert_eq!(
+            lines,
+            vec![
+                format!("[0:01] {both}"),
+                "[0:12] Then we order the paint.".into()
+            ]
+        );
+        // The words that the retry has go to their own time. The others stay.
+        let (lines, _) = decode_scripted(&bursts, &group, &["", "Ravi has the drawing.", ""]);
+        assert_eq!(
+            lines,
+            vec![
+                "[0:01] The fence needs a new gate.",
+                "[0:06] Ravi has the drawing.",
+                "[0:12] Then we order the paint.",
+            ]
+        );
     }
 
     #[test]
@@ -1823,6 +1937,230 @@ mod tests {
             vec!["[0:01] गेट नया है और रंग हरा है", "[0:06] You.", "[0:12] Good."]
         );
         assert_eq!(calls, 2);
+    }
+
+    /// Random groups with known words. Each word has its own time, and the
+    /// lines of the group call cut the words anywhere and can leave some out.
+    /// A call on one chunk hears all of it.
+    #[test]
+    fn no_word_is_lost_or_doubled_or_moved_in_random_groups() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut random = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % below
+        };
+        for case in 0..300 {
+            // In the second half, one chunk gives no words when it is alone.
+            let deaf = (case >= 150).then(|| random(3));
+            // Chunks of one or two stretches, with a pause after each.
+            let mut chunks = Vec::new();
+            let mut words: Vec<(usize, usize, usize, String)> = Vec::new(); // chunk, from, to
+            let mut at = S / 2;
+            for chunk in 0..2 + random(3) {
+                let start = at;
+                for stretch in 0..1 + random(2) {
+                    at += stretch * (S + random(S));
+                    for _ in 0..3 + random(8) {
+                        let to = at + 3 * S / 10;
+                        words.push((chunk, at, to, format!("w{}", words.len())));
+                        at = to;
+                    }
+                }
+                chunks.push((start, at));
+                at += S / 2 + random(3 * S);
+            }
+            let mut samples = vec![0.0; at + S];
+            for (chunk, from, to, _) in &words {
+                samples[*from..*to].fill(level(*chunk as u32));
+            }
+            let runs = group_runs(&chunks);
+            let secs = |source: usize| joined_position(&runs, source) as f64 / S as f64;
+            let mut group_lines = Vec::new();
+            let mut next = 0;
+            while next < words.len() {
+                let end = (next + 1 + random(14)).min(words.len());
+                let line = &words[next..end];
+                // One line in six is missing, and one in six lost its end.
+                let kept = match random(6) {
+                    0 => 0,
+                    1 => line.len().div_ceil(2),
+                    _ => line.len(),
+                };
+                if kept > 0 {
+                    let text: Vec<&str> = line[..kept].iter().map(|w| w.3.as_str()).collect();
+                    group_lines.push(TimedText {
+                        start: secs(line[0].1),
+                        end: secs(line[line.len() - 1].2 - 1),
+                        text: text.join(" "),
+                    });
+                }
+                next = end;
+            }
+            let shown: Vec<String> = group_lines
+                .iter()
+                .map(|line| format!("{:.1}-{:.1} {}", line.start, line.end, line.text))
+                .collect();
+            let mut group_lines = Some(group_lines);
+            let mut heard = Vec::new();
+            let mut decoder = |audio: &[f32]| -> Result<Option<DecodedAudio>, TranscribeError> {
+                let segments = group_lines.take().unwrap_or_else(|| {
+                    let chunk = (0..chunks.len())
+                        .find(|&chunk| audio.contains(&level(chunk as u32)))
+                        .unwrap();
+                    heard.push(chunk);
+                    if deaf == Some(chunk) {
+                        return Vec::new();
+                    }
+                    let own = words.iter().filter(|word| word.0 == chunk);
+                    let text: Vec<&str> = own.map(|word| word.3.as_str()).collect();
+                    vec![TimedText {
+                        start: 0.0,
+                        end: audio.len() as f64 / S as f64,
+                        text: text.join(" "),
+                    }]
+                });
+                Ok(Some(DecodedAudio {
+                    segments,
+                    stats: FilterStats::default(),
+                }))
+            };
+            let group = DecodeGroup {
+                chunks: chunks.clone(),
+            };
+            let out = decode_groups(&mut decoder, &samples, &[group], 0).unwrap();
+            let got: Vec<&str> = out
+                .lines
+                .iter()
+                .flat_map(|line| line.split_once("] ").unwrap().1.split(' '))
+                .collect();
+            // A word that no line has and that starts no stretch of its own
+            // cannot be known as lost.
+            let known = |word: &str| {
+                shown
+                    .iter()
+                    .any(|line| line.split(' ').any(|one| one == word))
+                    || words.iter().any(|(chunk, _, _, one)| {
+                        one == word && heard.contains(chunk) && deaf != Some(*chunk)
+                    })
+            };
+            let want: Vec<&str> = words
+                .iter()
+                .map(|word| word.3.as_str())
+                .filter(|word| known(word))
+                .collect();
+            if deaf.is_some() {
+                // A word can then stand twice, but it must stand.
+                let lost: Vec<&&str> = want.iter().filter(|word| !got.contains(word)).collect();
+                assert!(
+                    lost.is_empty(),
+                    "case {case}: {lost:?} of {shown:?}, {out:?}",
+                    out = out.lines
+                );
+                continue;
+            }
+            assert_eq!(
+                got, want,
+                "case {case}: {shown:?}, heard alone {heard:?}, words {words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_reply_at_the_end_of_a_long_line_is_not_lost() {
+        // The first chunk has a stretch at 1 s and one at 6 s. No line starts
+        // in the second one, so the chunk is decoded alone and its long line
+        // goes. That line also has the reply that starts the next chunk.
+        let mut samples = burst_audio(20.0, &[(1.0, 2.0, 0), (6.0, 2.0, 0), (12.0, 3.0, 1)]);
+        samples[17 * S..18 * S].fill(level(2));
+        let group = DecodeGroup {
+            chunks: vec![(S, 8 * S), (12 * S, 15 * S), (17 * S, 18 * S)],
+        };
+        let long = "We will paint the whole long fence here on Monday.";
+        let mut decoder = |audio: &[f32]| -> Result<Option<DecodedAudio>, TranscribeError> {
+            let line = |start: f64, end: f64, text: &str| TimedText {
+                start,
+                end,
+                text: text.into(),
+            };
+            let segments = match audio.len() / S {
+                7 => vec![line(0.0, 7.0, long)],
+                3 => vec![
+                    line(0.0, 1.2, "Not green."),
+                    line(1.2, 3.0, "Blue is better."),
+                ],
+                _ => vec![
+                    line(0.0, 9.2, &format!("{long} Not green.")),
+                    line(9.2, 11.0, "Blue is better."),
+                    line(12.0, 13.0, "Good."),
+                ],
+            };
+            Ok(Some(DecodedAudio {
+                segments,
+                stats: FilterStats::default(),
+            }))
+        };
+        let out = decode_groups(&mut decoder, &samples, &[group], 0).unwrap();
+        assert_eq!(
+            out.lines,
+            vec![
+                format!("[0:01] {long}"),
+                "[0:12] Not green.".into(),
+                "[0:13] Blue is better.".into(),
+                "[0:17] Good.".into(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reply_that_only_the_group_heard_is_not_lost() {
+        // The line over three chunks goes when the second one is decoded
+        // alone. The third one gives nothing alone.
+        let long = "We will paint the whole long fence here on Monday.";
+        let (lines, _) = decode_scripted(
+            &[(1.0, 3.0), (6.0, 3.0), (11.0, 1.2), (15.0, 3.0)],
+            &[
+                (
+                    0.0,
+                    10.2,
+                    &format!("{long} The gate stays as it is. Not green."),
+                ),
+                (11.7, 14.5, "Then we order the paint."),
+            ],
+            &[long, "The gate stays as it is.", "", ""],
+        );
+        assert_eq!(
+            lines,
+            vec![
+                format!("[0:01] {long}"),
+                "[0:06] The gate stays as it is.".into(),
+                "[0:11] Not green.".into(),
+                "[0:15] Then we order the paint.".into(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reply_of_one_word_does_not_stand_twice() {
+        for (both, first, reply) in [
+            (
+                "Shall we paint the gate? Yes.",
+                "Shall we paint the gate?",
+                "Yes.",
+            ),
+            ("क्या गेट हरा है? हाँ।", "क्या गेट हरा है?", "हाँ।"),
+        ] {
+            let (lines, _) = decode_scripted(
+                &[(1.0, 3.0), (6.0, 2.0), (12.0, 3.0)],
+                &[(0.0, 6.0, both), (7.2, 11.0, "Then we order the paint.")],
+                &[first, reply, ""],
+            );
+            assert_eq!(
+                lines[..2],
+                [format!("[0:01] {first}"), format!("[0:06] {reply}")]
+            );
+        }
     }
 
     #[test]
