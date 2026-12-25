@@ -67,6 +67,10 @@ pub(crate) enum Notice {
     CommunicationsLost {
         reason: String,
     },
+    /// The computer slept for so long until now. The recording does not have that time.
+    Slept {
+        length: Duration,
+    },
     ChunksDropped {
         count: u64,
     },
@@ -89,6 +93,8 @@ pub(crate) struct LoopbackEngine {
     without_device: bool,
     default_lost: bool,
     communications_lost: bool,
+    /// The origin at the last tick. It moves when the computer sleeps.
+    awake_origin: Instant,
     notices: Vec<Notice>,
 }
 
@@ -108,6 +114,7 @@ impl LoopbackEngine {
             without_device: false,
             default_lost: false,
             communications_lost: false,
+            awake_origin: now,
             notices: Vec::new(),
         }
     }
@@ -169,6 +176,12 @@ impl LoopbackEngine {
             lane.timeline.advance(now, &mut lane.samples);
         }
         self.mix();
+
+        let length = self.origin().saturating_duration_since(self.awake_origin);
+        if !length.is_zero() {
+            self.awake_origin = self.origin();
+            self.notices.push(Notice::Slept { length });
+        }
 
         let mut opens = Vec::new();
         match self.default.poll(now) {

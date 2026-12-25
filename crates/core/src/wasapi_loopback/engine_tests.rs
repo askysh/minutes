@@ -540,6 +540,19 @@ fn a_device_that_stands_in_is_not_said_to_be_the_followed_one() {
     );
 }
 
+/// The log of the lost parts needs it, because the recording does not have that time.
+#[test]
+fn sleep_is_told_once_with_its_length() {
+    let mut session = Session::running();
+    session.play(default(1), 1_000, 0.5);
+    session.now_ms += 3_600_000;
+    session.idle(2_000);
+    let [Notice::Slept { length }] = session.notices[..] else {
+        panic!("{:?}", session.notices);
+    };
+    assert!(length.as_secs().abs_diff(3_600) <= 1, "{length:?}");
+}
+
 #[test]
 fn only_overruns_that_lost_audio_are_counted() {
     let mut session = Session::running();

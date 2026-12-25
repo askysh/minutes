@@ -24,6 +24,15 @@ impl Reporter {
                 self.stand_in.replace(Some(device.clone()));
             }
             Notice::Following { .. } => self.end_lost_part(),
+            // A part that goes on over the sleep is two parts.
+            Notice::Slept { length } => {
+                let now = Local::now();
+                if let Some(from) = self.lost_since.take() {
+                    let stand_in = self.stand_in.borrow();
+                    log_lost_part(Side::Call, from, now - *length, stand_in.as_deref());
+                    self.lost_since.set(Some(now));
+                }
+            }
             _ => {}
         }
         say(notice);
@@ -48,6 +57,7 @@ impl Drop for Reporter {
 /// desktop app has only the log file.
 fn say(notice: &Notice) {
     let (level, step, message) = match notice {
+        Notice::Slept { .. } => return,
         Notice::Interrupted { reason } => (
             "warn",
             "system_audio_interrupted",
@@ -107,4 +117,34 @@ fn say(notice: &Notice) {
         "message": message,
     }))
     .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_lost_part_does_not_go_on_over_the_sleep() {
+        let reporter = Reporter::default();
+        let length = Duration::from_secs(3_600);
+        reporter.report(&Notice::Slept { length });
+        assert_eq!(reporter.lost_since.get(), None);
+        reporter.report(&Notice::NoOutputDevice);
+        let long_ago = Local::now() - Duration::from_secs(3_610);
+        reporter.lost_since.set(Some(long_ago));
+        reporter.report(&Notice::Slept { length });
+        let since = reporter.lost_since.get().unwrap();
+        assert!((Local::now() - since).num_seconds() < 5);
+        reporter.lost_since.set(None);
+        let log = std::fs::read_to_string(crate::logging::log_path()).unwrap();
+        let mut entries = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok());
+        let lost = entries.any(|entry| {
+            let seconds = entry["seconds"].as_f64().unwrap_or_default();
+            entry["step"] == "recording_part_lost" && (9.0..=11.0).contains(&seconds)
+        });
+        assert!(lost, "the ten seconds before the sleep are a part");
+    }
 }
