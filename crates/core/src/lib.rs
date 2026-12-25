@@ -252,6 +252,7 @@ pub mod voice_live;
 #[cfg(all(feature = "streaming", any(target_os = "windows", test)))]
 mod wasapi_loopback;
 pub mod watch;
+mod word_match;
 
 // Streaming audio API (for Prompter and other real-time consumers)
 mod background_open;

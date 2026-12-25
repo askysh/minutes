@@ -4,6 +4,7 @@
 
 use crate::diarize::{CaptureSource, DiarizationResult};
 use crate::transcribe::{FilterStats, TranscribeResult};
+use crate::word_match::normalized_words;
 
 #[derive(Debug, Clone)]
 struct SourceLine {
@@ -97,16 +98,6 @@ fn source_lines(source: CaptureSource, result: &TranscribeResult) -> Vec<SourceL
         next += found + 1;
     }
     lines
-}
-
-fn normalized_words(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .map(|word| {
-            word.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|word| !word.is_empty())
-        .collect()
 }
 
 #[derive(Clone, Copy, Default)]
