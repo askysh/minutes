@@ -1786,7 +1786,7 @@ mod tests {
         // A small model writes invented Hindi over three chunks. The first
         // chunk has no words alone, and the other two have the real ones.
         let bursts = [(1.0, 1.0), (4.0, 2.0), (9.0, 2.0), (14.0, 2.0)];
-        let invented = "अगर कोड कितने का या तुमने बुला तो इस लेख";
+        let invented = "बगीचे में पीले फूल खिले हैं और नीला फाटक बंद है";
         let group = [(0.0, 8.4, invented), (8.8, 11.0, "Good.")];
         let (lines, _) = decode_scripted(
             &bursts,
