@@ -355,6 +355,11 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
         std::mem::take(&mut self.came_back)
     }
 
+    /// Whether the last device is new and did not have the time yet to prove that it works.
+    pub(crate) fn is_on_trial(&self) -> bool {
+        self.changed && !self.proven
+    }
+
     /// Closes a device that is not in use any more. That can take half a second with a
     /// Bluetooth microphone, and it can hang, so nothing waits for it.
     pub(crate) fn close<T: Send + 'static>(&self, device: T) {

@@ -943,13 +943,23 @@ fn stops_with_call_sides(from: u64, life: Duration) -> Option<u64> {
 
 #[test]
 fn a_device_that_fails_again_and_again_does_not_hide_the_silence() {
-    assert_eq!(stops_with_call_sides(0, Duration::from_secs(2)), Some(660));
+    for life in [2, 4] {
+        let stops = stops_with_call_sides(0, Duration::from_secs(life));
+        // The last one gets the time to show that it works.
+        assert!(
+            stops.is_some_and(|at| (660..=670).contains(&at)),
+            "{stops:?}"
+        );
+    }
 }
 
 /// The call side comes back in the last minute before the stop, and it works.
 #[test]
 fn a_device_that_comes_back_keeps_the_recording() {
-    assert_eq!(stops_with_call_sides(630, Duration::from_secs(3_600)), None);
+    for from in [630, 656, 658] {
+        let stops = stops_with_call_sides(from, Duration::from_secs(3_600));
+        assert_eq!(stops, None, "back at {from}");
+    }
 }
 
 /// The tap breaks while nothing plays, and then somebody speaks. Until the next question,

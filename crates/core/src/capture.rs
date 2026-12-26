@@ -120,6 +120,8 @@ pub struct RecordingSafetyGuard {
     nudge_count: u32,
     grace_start: Option<Instant>,
     last_silence_check: Instant,
+    /// When a device was last seen that is new and must still show that it works.
+    on_trial: Option<Instant>,
     last_disk_check: Instant,
     last_available_mb: Option<u64>,
     time_cap_warned: bool,
@@ -139,6 +141,10 @@ fn nudge_threshold_secs(base: u64, count: u32) -> u64 {
 /// Grace period before auto-stop: if audio resumes, defer.
 const GRACE_PERIOD_SECS: u64 = 60;
 
+/// How much longer the auto-stop waits for a device that has just come back. It needs five
+/// seconds to show that it works. The limit is for devices that fail again and again.
+const TRIAL_SECS: u64 = 10;
+
 impl RecordingSafetyGuard {
     pub fn new(config: &crate::config::RecordingConfig, output_path: &Path) -> Self {
         let now = Instant::now();
@@ -154,6 +160,7 @@ impl RecordingSafetyGuard {
             nudge_count: 0,
             grace_start: None,
             last_silence_check: now,
+            on_trial: None,
             last_disk_check: now,
             last_available_mb: None,
             time_cap_warned: false,
@@ -165,6 +172,22 @@ impl RecordingSafetyGuard {
     pub fn with_intent(mut self, intent: RecordingIntent) -> Self {
         self.intent = Some(intent);
         self
+    }
+
+    /// Listens to the recovery of a device. A new device that works begins the time of
+    /// silence again, and the auto-stop waits for one that is still on trial.
+    fn follow<S: MicrophoneSource>(
+        &mut self,
+        recovery: &mut MicrophoneRecovery<S>,
+        device: &Option<S::Microphone>,
+        now: Instant,
+    ) {
+        if recovery.has_come_back() {
+            self.extend();
+        }
+        if device.is_some() && recovery.is_on_trial() {
+            self.on_trial = Some(now);
+        }
     }
 
     /// Reset the silence timer (called when user clicks "Keep Recording").
@@ -357,7 +380,12 @@ impl RecordingSafetyGuard {
             if silent_secs >= effective_limit {
                 // Grace period: check if audio just resumed
                 if let Some(grace) = self.grace_start {
-                    if now.saturating_duration_since(grace).as_secs() >= GRACE_PERIOD_SECS {
+                    let waited = now.saturating_duration_since(grace).as_secs();
+                    let on_trial = self.on_trial.is_some_and(|seen| {
+                        now.saturating_duration_since(seen) <= std::time::Duration::from_secs(2)
+                    });
+                    let limit = if on_trial { TRIAL_SECS } else { 0 };
+                    if waited >= GRACE_PERIOD_SECS + limit {
                         // Grace period expired, still silent: stop
                         let minutes = silent_secs / 60;
                         return SafetyAction::Stop(
@@ -1624,6 +1652,7 @@ fn follow_microphones<S: MicrophoneSource<Microphone = CaptureInput>>(
     now: Instant,
 ) -> bool {
     let changed = recovery.poll(input, queue.started, now);
+    safety_guard.follow(recovery, input, now);
     if let Some(retired) = changed {
         if let Some(retired) = &retired {
             retired.gate.close();
@@ -1635,9 +1664,6 @@ fn follow_microphones<S: MicrophoneSource<Microphone = CaptureInput>>(
         }
         // Start the first attempt now, and not in the next round of the loop.
         recovery.poll(input, queue.started, now);
-    }
-    if recovery.has_come_back() {
-        safety_guard.extend();
     }
     log_lost_audio(recovery, queue);
     // The first packet of the next microphone is a little older than now.
@@ -2932,7 +2958,8 @@ fn keep_microphone<S: MicrophoneSource<Microphone = AudioStream>>(
         slots.change_microphone(retired.as_ref(), origin, crate::streaming::is_mic_muted);
         recovery.close(retired);
     }
-    if recovery.has_come_back() | std::mem::take(&mut slots.call_goes_on) {
+    safety_guard.follow(recovery, voice, now);
+    if std::mem::take(&mut slots.call_goes_on) {
         safety_guard.extend();
     }
 }
@@ -2951,9 +2978,7 @@ fn keep_call_side<S: MicrophoneSource<Microphone = CallSide>>(
         slots.change_call_side(retired.as_ref());
         recovery.close(retired);
     }
-    if recovery.has_come_back() {
-        safety_guard.extend();
-    }
+    safety_guard.follow(recovery, side, now);
 }
 
 #[cfg(feature = "streaming")]
