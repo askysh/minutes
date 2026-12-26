@@ -631,3 +631,17 @@ fn a_microphone_that_survives_the_sleep_joins_again_by_the_clock() {
     recording.time_until("Headset");
     assert_eq!(recording.windows.windows().streams.len(), 2);
 }
+
+/// A microphone that works is no warning.
+#[test]
+fn a_microphone_that_is_taken_is_logged_as_information() {
+    crate::test_support::with_temp_home(|_| {
+        Recording::with("Headset of the log test");
+        let log = std::fs::read_to_string(crate::logging::log_path()).unwrap();
+        let mut entries = log
+            .lines()
+            .filter(|line| line.contains("Headset of the log test"))
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok());
+        assert_eq!(entries.next().unwrap()["level"], "info");
+    });
+}

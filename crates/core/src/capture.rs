@@ -2930,12 +2930,16 @@ fn log_lost_audio_of_a_call(
 
 /// Say it in the terminal, in the trace, and in the log file. The desktop app has
 /// only the log file.
-pub(crate) fn report_capture(step: &str, message: &str) {
+pub(crate) fn report_capture(level: &str, step: &str, message: &str) {
     eprintln!("[minutes] {message}");
-    tracing::warn!("{message}");
+    match level {
+        "info" => tracing::info!("{message}"),
+        "warn" => tracing::warn!("{message}"),
+        _ => tracing::error!("{message}"),
+    }
     crate::logging::append_log(&serde_json::json!({
         "ts": chrono::Local::now().to_rfc3339(),
-        "level": "warn",
+        "level": level,
         "step": step,
         "message": message,
     }))
@@ -3029,6 +3033,7 @@ fn record_to_wav_dual_source(
         voice.join(now);
         if voice.first_audio().is_none() && !stop_flag.load(Ordering::Relaxed) {
             report_capture(
+                "warn",
                 "microphone_late",
                 "The microphone is slow to start. The call side is recorded already, and the microphone joins at the right time.",
             );
@@ -3160,6 +3165,7 @@ fn record_to_wav_dual_source(
                 Ok(stream) => call_side = Some(CallSide::new(stream, system_rx, &plan, None)),
                 Err(error) => {
                     report_capture(
+                        "error",
                         "call_capture_stopped",
                         &format!("The recording stops, because call capture cannot be started again: {error}"),
                     );
@@ -3255,6 +3261,7 @@ fn record_to_wav_dual_source(
     for (source, content) in stem_contents {
         if call_side_is_empty(source, plan.call_capture_backend, &content) {
             report_capture(
+                "warn",
                 "system_audio_never_heard",
                 "WARNING: the call side of this recording is completely silent. Windows played nothing on the default output or on the default communications device. If you heard the other side, the call app plays on another device: choose the default device in its audio settings.",
             );

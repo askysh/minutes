@@ -84,7 +84,7 @@ impl Side {
                 ("system_audio_interrupted", format!("System audio capture was interrupted ({reason}). Reconnecting. The recording continues."))
             }
         };
-        crate::capture::report_capture(step, &message);
+        crate::capture::report_capture("warn", step, &message);
     }
 
     fn report_opened(self, name: &str) {
@@ -102,7 +102,7 @@ impl Side {
                 format!("System audio capture now follows \"{name}\"."),
             ),
         };
-        crate::capture::report_capture(step, &message);
+        crate::capture::report_capture("info", step, &message);
     }
 }
 

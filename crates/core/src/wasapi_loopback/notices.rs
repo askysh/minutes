@@ -53,8 +53,6 @@ impl Drop for Reporter {
     }
 }
 
-/// Say what happened in the terminal, in the trace, and in the log file. The
-/// desktop app has only the log file.
 fn say(notice: &Notice) {
     let (level, step, message) = match notice {
         Notice::Slept { .. } => return,
@@ -104,19 +102,7 @@ fn say(notice: &Notice) {
             format!("{count} chunks (100 ms each) of system audio were dropped because the recorder could not keep up. They are silence in the recording."),
         ),
     };
-    eprintln!("[minutes] {message}");
-    match level {
-        "info" => tracing::info!("{message}"),
-        "warn" => tracing::warn!("{message}"),
-        _ => tracing::error!("{message}"),
-    }
-    crate::logging::append_log(&serde_json::json!({
-        "ts": chrono::Local::now().to_rfc3339(),
-        "level": level,
-        "step": step,
-        "message": message,
-    }))
-    .ok();
+    crate::capture::report_capture(level, step, &message);
 }
 
 #[cfg(test)]
