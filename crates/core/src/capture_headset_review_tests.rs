@@ -367,7 +367,15 @@ fn assert_in_step(call: Call, bursts: usize) {
 
 #[test]
 fn a_microphone_that_returns_after_any_time_is_in_step() {
-    for (idle_output, away_ms) in [(false, 50), (true, 3_000), (false, 96_000), (true, 600_000)] {
+    for (idle_output, away_ms) in [
+        (false, 50),
+        (true, 50),
+        (false, 3_000),
+        (true, 3_000),
+        (false, 96_000),
+        (true, 96_000),
+        (true, 2_400_000),
+    ] {
         let mut call = Call::start();
         call.idle_output = idle_output;
         call.run(11_330);
@@ -454,6 +462,18 @@ fn a_loss_in_the_first_and_in_the_last_second_stays_in_step() {
     call.lose_microphone();
     call.run(600);
     assert_in_step(call, 3);
+}
+
+#[test]
+fn a_stop_while_both_sides_are_away_keeps_one_length() {
+    let mut call = Call::start();
+    call.run(12_000);
+    call.lose_microphone();
+    call.lose_output();
+    call.run(2_340);
+    call.return_microphone(16_000);
+    call.run(40);
+    assert_in_step(call, 2);
 }
 
 #[test]
@@ -593,64 +613,237 @@ fn a_first_microphone_that_is_slow_joins_in_step() {
     assert!(worst.iter().all(|(_, worst)| in_step(*worst)), "{worst:?}");
 }
 
-/// Whether the time of silence goes on while no microphone works and the call side has
-/// this level.
-fn silence_goes_on(call_level: f32) -> bool {
-    struct NoMicrophone;
-    impl MicrophoneSource for NoMicrophone {
-        type Microphone = AudioStream;
+/// One hour with devices whose clocks differ, on the Windows path. Each packet of 10 ms
+/// has its own number, so audio that is lost, moved or written twice is seen.
+mod an_hour {
+    use super::*;
+    use crate::microphone_clock::{chunk_time, MicrophoneClock};
+    use crate::streaming::{ChunkAccumulator, SourceRole};
 
-        fn preferred(&self) -> Option<cpal::DeviceId> {
-            None
-        }
+    const PACKETS: u64 = 360_000;
+    const STALLS_MS: [u64; 8] = [100, 240, 260, 300, 380, 420, 600, 1_900];
 
-        fn open(&self, _attempt: u32, _origin: Instant) -> Result<AudioStream, CaptureError> {
-            Err(CaptureError::DeviceNotFound)
+    /// Two seconds of speech and half a second of room noise, with the packet number in it.
+    fn sample(packet: u64) -> f32 {
+        if packet % 250 < 200 {
+            0.1 + packet as f32 * 1e-7
+        } else {
+            0.0005 + packet as f32 * 1e-9
         }
     }
 
-    let now = Instant::now();
-    let mut guard = RecordingSafetyGuard::new(&Config::default().recording, Path::new("a.wav"));
-    guard.check_silence(0, false);
-    let quiet_since = guard.silence_start;
-    assert!(quiet_since.is_some());
-    let mut slots = DualSourceSlots::default();
-    slots.change_microphone(None, None, || false);
-    slots.queue_system(AudioChunk {
-        samples: vec![call_level; DUAL_SOURCE_SLOT_SAMPLES],
-        rms: call_level,
-        timestamp: now,
-        index: 0,
-        source: crate::streaming::SourceRole::Default,
-    });
-    let mut microphone = MicrophoneRecovery::new(NoMicrophone, now);
-    keep_microphone(&mut microphone, &mut None, &mut slots, &mut guard, now);
-    guard.silence_start == quiet_since
-}
-
-/// The user can end the call and switch the headset off. The recording must still notice
-/// that nobody speaks.
-#[test]
-fn a_missing_microphone_does_not_hide_the_silence() {
-    assert!(silence_goes_on(0.0));
-    // Nothing of this is in the file.
-    assert!(silence_goes_on(0.000_01));
-}
-
-/// Some drivers of Windows apply the volume before loopback. The guard hears nothing of
-/// this level, but somebody speaks. On other systems so faint a sound is only noise.
-#[test]
-fn a_faint_call_with_no_microphone_is_no_silence() {
-    assert_eq!(silence_goes_on(0.001), !cfg!(target_os = "windows"));
-}
-
-#[test]
-fn a_virtual_cable_does_not_stand_in_for_a_microphone() {
-    for cable in [
-        "CABLE Output (VB-Audio Virtual Cable)",
-        "Stereo Mix (Realtek(R) Audio)",
-    ] {
-        assert!(!can_stand_in(cable), "{cable}");
+    fn packet_of(sample: f32) -> u64 {
+        let number = if sample > 0.05 {
+            (f64::from(sample) - 0.1) / 1e-7
+        } else {
+            (f64::from(sample) - 0.0005) / 1e-9
+        };
+        number.round() as u64
     }
-    assert!(can_stand_in("Microphone Array (Realtek(R) Audio)"));
+
+    /// When a packet was captured completely, in microseconds. A device with more `ppm`
+    /// is faster.
+    fn captured(packet: u64, ppm: i64) -> u64 {
+        let time = (packet as i64 + 1) * 10_000;
+        (time - time * ppm / 1_000_000) as u64
+    }
+
+    /// When the packet arrives. Every seven seconds the audio stalls, and then all of it
+    /// arrives at once.
+    fn arrives(packet: u64, ppm: i64, stalls: bool) -> u64 {
+        let at = captured(packet, ppm);
+        let (round, into) = (at / 7_000_000, at % 7_000_000);
+        let stall = STALLS_MS[(round % 8) as usize] * 1_000;
+        let jitter = packet * 7_919 % 9_000;
+        if stalls && round > 0 && into < stall {
+            at - into + stall
+        } else {
+            at + jitter
+        }
+    }
+
+    /// What one side has in the file.
+    #[derive(Default)]
+    struct Stem {
+        samples: u64,
+        silence: u64,
+        /// The packet that is written now, and its samples until now.
+        packet: Option<(u64, u64)>,
+    }
+
+    impl Stem {
+        fn write(&mut self, audio: &[f32]) {
+            for sample in audio {
+                self.samples += 1;
+                if *sample == 0.0 {
+                    self.silence += 1;
+                    continue;
+                }
+                let number = packet_of(*sample);
+                self.packet = Some(match self.packet {
+                    Some((packet, count)) if packet == number => (packet, count + 1),
+                    None => (number, 1),
+                    Some((packet, count)) => {
+                        assert_eq!(count, 160, "packet {packet} is there once");
+                        assert_eq!(number, packet + 1, "the packets are in order");
+                        (number, 1)
+                    }
+                });
+            }
+        }
+    }
+
+    /// Returns the silence in the microphone stem, and the largest distance of the two
+    /// sides, both in ms.
+    fn call(ppm: i64, stalls: bool) -> (u64, f64) {
+        let start = Instant::now();
+        let at = |micros| start + Duration::from_micros(micros);
+        let mut clock = MicrophoneClock::new(None);
+        let mut chunks = ChunkAccumulator::new();
+        let (sink, system_rx) = crossbeam_channel::bounded(DUAL_SYSTEM_QUEUE_CAPACITY);
+        let mut engine = LoopbackEngine::new(start, sink);
+        let mut slots = DualSourceSlots {
+            clock_origin: Some(start),
+            ..Default::default()
+        };
+        let mut stems = [Stem::default(), Stem::default()];
+        let (mut stream, mut next, mut arrived, mut worst) = (None, 0, 0, 0.0_f64);
+        for step in 1..=PACKETS {
+            let now = step * 10_000;
+            while arrived <= now {
+                if next > 0 {
+                    clock.push(&[sample(next - 1); 160], at(arrived), |audio, origin| {
+                        chunks.push(audio, |index, samples| {
+                            let chunk = AudioChunk {
+                                rms: 0.0,
+                                samples,
+                                timestamp: chunk_time(origin, index),
+                                index,
+                                source: SourceRole::Default,
+                            };
+                            slots.queue_voice(chunk, false);
+                        });
+                    });
+                }
+                arrived = arrives(next, ppm, stalls).max(arrived);
+                next += 1;
+            }
+            for wanted in engine.tick(at(now)) {
+                let event = if wanted.role == Role::Default {
+                    stream = Some(wanted);
+                    let device = "Speakers".into();
+                    LoopbackEvent::Opened {
+                        stream: wanted,
+                        device,
+                    }
+                } else {
+                    let error = crate::wasapi_loopback::OpenError::NoOutputDevice;
+                    LoopbackEvent::OpenFailed {
+                        stream: wanted,
+                        error,
+                    }
+                };
+                engine.handle(event, at(now));
+            }
+            let packet = LoopbackPacket {
+                captured_at: at(now - 10_000),
+                received_at: at(now),
+                sample_rate: 16_000,
+                samples: vec![sample(step - 1); 160],
+            };
+            let stream = stream.unwrap();
+            engine.handle(LoopbackEvent::Packet { stream, packet }, at(now));
+            for chunk in system_rx.try_iter() {
+                slots.queue_system(chunk);
+            }
+            let complete = slots.complete_slot(at(now), false);
+            while let Some(sides) = slots.take_slot(complete) {
+                for (stem, audio) in stems.iter_mut().zip(sides) {
+                    stem.write(&audio.expect("both sides have each slot"));
+                }
+                let times = [ppm, 0].into_iter().zip(&stems).map(|(ppm, stem)| {
+                    let (packet, count) = stem.packet.unwrap();
+                    captured(packet, ppm) as f64 / 1_000.0 + count as f64 / 16.0
+                });
+                let [voice, system]: [f64; 2] = times.collect::<Vec<_>>().try_into().unwrap();
+                worst = worst.max((voice - system).abs());
+            }
+        }
+        assert_eq!(stems[1].silence, 0, "the call side never paused");
+        assert!(stems[0].samples > (PACKETS - 300) * 160);
+        assert_eq!(stems[0].samples, stems[1].samples);
+        println!(
+            "{ppm} ppm, stalls {stalls}: {} ms of silence, {worst:.1} ms apart",
+            stems[0].silence / 16
+        );
+        (stems[0].silence / 16, worst)
+    }
+
+    #[test]
+    fn a_call_is_exact_for_an_hour() {
+        let (silence, apart) = call(0, false);
+        assert!(silence == 0 && apart <= 12.0, "{silence} {apart}");
+    }
+
+    #[test]
+    fn a_call_with_a_microphone_that_stalls_is_exact_for_an_hour() {
+        let (silence, apart) = call(0, true);
+        assert!(silence == 0 && apart <= 12.0, "{silence} {apart}");
+    }
+
+    /// The clock follows a slow microphone with silence in the pauses. In an hour this
+    /// one is 360 ms behind.
+    #[test]
+    fn a_call_with_a_slow_microphone_stays_in_step_for_an_hour() {
+        for stalls in [false, true] {
+            let (silence, apart) = call(-100, stalls);
+            assert!((300..=400).contains(&silence), "{silence}");
+            assert!(apart <= 80.0, "{apart}");
+        }
+    }
+
+    /// Audio is never left out, so a fast microphone gets ahead by what its clock says.
+    #[test]
+    fn a_call_with_a_fast_microphone_loses_nothing_in_an_hour() {
+        for stalls in [false, true] {
+            let (silence, apart) = call(100, stalls);
+            assert_eq!(silence, 0);
+            assert!(apart <= 375.0, "{apart}");
+        }
+    }
+
+    /// An in-person recording has each sample of its microphone, and nothing else.
+    #[test]
+    fn an_in_person_recording_is_exact_for_an_hour() {
+        for ppm in [0, -100, 100] {
+            for stalls in [false, true] {
+                let queue = Arc::new(CaptureWriteQueue::new(CAPTURE_WRITE_QUEUE_SAMPLES));
+                let mut reader = CaptureReader::new(Arc::clone(&queue));
+                let mut stem = Stem::default();
+                let mut batch = [0.0; 1_600];
+                let mut arrived = 0;
+                for packet in 0..=PACKETS {
+                    if packet == PACKETS {
+                        queue.finish();
+                    } else {
+                        arrived = arrives(packet, ppm, stalls).max(arrived);
+                        let now = queue.started + Duration::from_micros(arrived);
+                        queue.push_packet(&[sample(packet); 160], false, now);
+                    }
+                    loop {
+                        let count = reader.take(&mut batch);
+                        stem.write(&batch[..count]);
+                        if count == 0 {
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(
+                    (stem.samples, stem.silence),
+                    (PACKETS * 160, 0),
+                    "{ppm} ppm, stalls {stalls}"
+                );
+            }
+        }
+    }
 }

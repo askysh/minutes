@@ -1,7 +1,7 @@
 //! Tells the user about changes in system-audio capture.
 
 use super::engine::Notice;
-use crate::capture::log_lost_part;
+use crate::microphone_recovery::{log_lost_part, Side};
 use chrono::{DateTime, Local};
 use std::cell::{Cell, RefCell};
 
@@ -29,7 +29,7 @@ impl Reporter {
                 let now = Local::now();
                 if let Some(from) = self.lost_since.take() {
                     let stand_in = self.stand_in.borrow();
-                    log_lost_part("call", from, now - *length, stand_in.as_deref());
+                    log_lost_part(Side::Call, from, now - *length, stand_in.as_deref());
                     self.lost_since.set(Some(now));
                 }
             }
@@ -41,7 +41,7 @@ impl Reporter {
     fn end_lost_part(&self) {
         let stand_in = self.stand_in.take();
         if let Some(from) = self.lost_since.take() {
-            log_lost_part("call", from, Local::now(), stand_in.as_deref());
+            log_lost_part(Side::Call, from, Local::now(), stand_in.as_deref());
         }
     }
 }
@@ -102,7 +102,7 @@ fn say(notice: &Notice) {
             format!("{count} chunks (100 ms each) of system audio were dropped because the recorder could not keep up. They are silence in the recording."),
         ),
     };
-    crate::capture::report_call_capture(level, step, &message);
+    crate::capture::report_capture(level, step, &message);
 }
 
 #[cfg(test)]
