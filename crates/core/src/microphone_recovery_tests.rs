@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::TempHome;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -160,10 +161,14 @@ struct Recording {
     now: Instant,
     /// How many times the silence stop began again.
     came_back: u32,
+    /// The recovery writes to the log, also when it ends. Without this, it can write into
+    /// the home of another test.
+    _home: TempHome,
 }
 
 impl Recording {
     fn with(name: &'static str) -> Self {
+        let home = TempHome::new();
         let windows = FakeSource::default();
         windows.plug_in(name, Device::Works);
         let now = Instant::now();
@@ -174,6 +179,7 @@ impl Recording {
             origin: now,
             now,
             came_back: 0,
+            _home: home,
         };
         recording.run(1_000);
         assert_eq!(recording.name(), Some(name));
@@ -635,13 +641,11 @@ fn a_microphone_that_survives_the_sleep_joins_again_by_the_clock() {
 /// A microphone that works is no warning.
 #[test]
 fn a_microphone_that_is_taken_is_logged_as_information() {
-    crate::test_support::with_temp_home(|_| {
-        Recording::with("Headset of the log test");
-        let log = std::fs::read_to_string(crate::logging::log_path()).unwrap();
-        let mut entries = log
-            .lines()
-            .filter(|line| line.contains("Headset of the log test"))
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok());
-        assert_eq!(entries.next().unwrap()["level"], "info");
-    });
+    let _recording = Recording::with("Headset of the log test");
+    let log = std::fs::read_to_string(crate::logging::log_path()).unwrap();
+    let mut entries = log
+        .lines()
+        .filter(|line| line.contains("Headset of the log test"))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok());
+    assert_eq!(entries.next().unwrap()["level"], "info");
 }

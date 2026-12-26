@@ -916,6 +916,7 @@ impl MicrophoneSource for CallSides {
 
 /// When a silent call stops by itself, in seconds. The call side is away until `from`.
 fn stops_with_call_sides(from: u64, life: Duration) -> Option<u64> {
+    let _home = crate::test_support::TempHome::new();
     let start = Instant::now();
     let clock = Arc::new(std::sync::Mutex::new(start));
     let sides = CallSides {
