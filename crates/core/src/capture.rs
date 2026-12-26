@@ -2626,8 +2626,24 @@ impl Microphones {
 }
 
 /// Whether an input can be a person's microphone. A virtual cable is an input as well.
+///
+/// This refuses less than the list of devices does. Real headsets have "Virtual Surround"
+/// or "PULSE" in their names, and a headset that is refused leaves your side silent.
 fn can_stand_in(name: &str) -> bool {
-    categorize_device(name, true, false, false) == DeviceCategory::Microphone
+    const CABLES: [&str; 6] = [
+        "virtual cable",
+        "virtual audio",
+        "vb-audio",
+        "voicemeeter",
+        "hi-fi cable",
+        "cable output",
+    ];
+    // Sound servers, which are devices of their own there.
+    const LINUX: [&str; 2] = ["pulse", "pipewire"];
+    let lower = name.to_lowercase();
+    let is_server = cfg!(target_os = "linux") && LINUX.iter().any(|hint| lower.contains(hint));
+    let is_cable = CABLES.iter().any(|hint| lower.contains(hint));
+    !is_server && !is_cable && !is_system_audio_device_name(name)
 }
 
 /// The description of a device. cpal panics when a driver does not answer as it
@@ -6628,9 +6644,18 @@ mod tests {
             "CABLE Output (VB-Audio Virtual Cable)",
             "Stereo Mix (Realtek(R) Audio)",
             "BlackHole 2ch",
+            "Voicemeeter Out B1",
+            "Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)",
+            "Hi-Fi Cable Output",
+            "Virtual Audio Device",
         ] {
             assert!(!can_stand_in(cable), "{cable}");
         }
+        // The name of a headset can say what it does, or be a brand.
+        assert!(can_stand_in("Microphone (HyperX Virtual Surround Sound)"));
+        let is_brand = !cfg!(target_os = "linux");
+        assert_eq!(can_stand_in("PULSE 3D Wireless Headset"), is_brand);
+        assert_eq!(can_stand_in("PulseAudio Sound Server"), is_brand);
         for microphone in [
             "Microphone Array (Realtek(R) Audio)",
             "MacBook Pro Microphone",
