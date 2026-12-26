@@ -775,6 +775,101 @@ fn a_recording_with_no_device_stops_by_itself() {
     assert_eq!(stops, [Some(660); 3]);
 }
 
+/// Call sides that can be opened from `from` on, and that die after `life`.
+struct CallSides {
+    clock: Arc<std::sync::Mutex<Instant>>,
+    from: Instant,
+    life: Duration,
+}
+
+struct Tap {
+    clock: Arc<std::sync::Mutex<Instant>>,
+    dies: Instant,
+}
+
+impl crate::system_audio_backend::SystemAudioStreamHandle for Tap {
+    fn has_error(&self) -> bool {
+        *self.clock.lock().unwrap() >= self.dies
+    }
+
+    fn route(&self) -> crate::system_audio_backend::RouteDescription {
+        crate::system_audio_backend::RouteDescription {
+            capture_backend: "test".into(),
+            device_name: None,
+        }
+    }
+}
+
+impl MicrophoneSource for CallSides {
+    type Microphone = CallSide;
+
+    fn preferred(&self) -> Option<cpal::DeviceId> {
+        None
+    }
+
+    fn side(&self) -> Side {
+        Side::Call
+    }
+
+    fn open(&self, _attempt: u32, _origin: Instant) -> Result<CallSide, CaptureError> {
+        let now = *self.clock.lock().unwrap();
+        if now < self.from {
+            return Err(CaptureError::DeviceNotFound);
+        }
+        let tap = Tap {
+            clock: Arc::clone(&self.clock),
+            dies: now + self.life,
+        };
+        Ok(CallSide {
+            stream: crate::system_audio_backend::StreamHandle::new(tap),
+            chunks: crossbeam_channel::never(),
+            name: "tap".into(),
+            output: None,
+            plays: None,
+            quiet: std::cell::RefCell::new(Quiet::new()),
+            first_audio: None,
+        })
+    }
+}
+
+/// When a silent call stops by itself, in seconds. The call side is away until `from`.
+fn stops_with_call_sides(from: u64, life: Duration) -> Option<u64> {
+    let start = Instant::now();
+    let clock = Arc::new(std::sync::Mutex::new(start));
+    let sides = CallSides {
+        clock: Arc::clone(&clock),
+        from: start + Duration::from_secs(from),
+        life,
+    };
+    let mut recovery = MicrophoneRecovery::new(sides, start);
+    let (mut side, mut slots) = (None, DualSourceSlots::default());
+    let mut guard = silent_guard(None);
+    for step in 0..900 * 5 {
+        let now = start + Duration::from_millis(step * 200);
+        *clock.lock().unwrap() = now;
+        if matches!(guard.check_at(0, false, now), SafetyAction::Stop(..)) {
+            return Some(step / 5);
+        }
+        keep_call_side(&mut recovery, &mut side, &mut slots, &mut guard, start, now);
+        if side.is_none() {
+            // The attempts run on threads of their own.
+            std::thread::sleep(Duration::from_micros(300));
+        }
+    }
+    None
+}
+
+#[test]
+fn a_device_that_fails_again_and_again_does_not_hide_the_silence() {
+    assert_eq!(stops_with_call_sides(0, Duration::from_secs(2)), Some(660));
+}
+
+/// The call side comes back in the last minute before the stop, and it works.
+#[test]
+fn a_device_that_comes_back_keeps_the_recording() {
+    assert_eq!(stops_with_call_sides(630, Duration::from_secs(3_600)), None);
+}
+
 /// The four tests below fail on d4648a72.
 const AUDIO_THAT_IS_LATE: &str = "16000 1 16000 1 0 1000 0";
 

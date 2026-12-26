@@ -203,6 +203,9 @@ pub(crate) struct MicrophoneRecovery<S: MicrophoneSource> {
     rested: Option<Instant>,
     opened: Instant,
     proven: bool,
+    /// The device in use took the place of another one, or of none.
+    changed: bool,
+    came_back: bool,
     /// The origin at the last poll.
     origin: Option<Instant>,
     polled: Instant,
@@ -225,6 +228,8 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
             rested: None,
             opened: now,
             proven: false,
+            changed: false,
+            came_back: false,
             origin: None,
             polled: now,
             awake_at: Local::now(),
@@ -277,6 +282,7 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
             }
             if !self.proven && now.saturating_duration_since(self.opened) >= PROVEN {
                 self.proven = true;
+                self.came_back = self.changed;
                 // This says nothing about the wanted one, if another stands in for it.
                 if self.is_wanted(microphone) {
                     self.opening.start_over();
@@ -336,6 +342,12 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
                 None
             }
         }
+    }
+
+    /// Whether a new device has proven since the last call that it works. One that only
+    /// opens can fail again and again.
+    pub(crate) fn has_come_back(&mut self) -> bool {
+        std::mem::take(&mut self.came_back)
     }
 
     /// Closes a device that is not in use any more. That can take half a second with a
@@ -406,6 +418,7 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
         self.heard = (0, now);
         self.opened = now;
         self.proven = false;
+        self.changed = true;
         self.last_error.clear();
         self.end_lost_part(microphone.first_audio().unwrap_or(now), now);
         Some(current.replace(microphone))

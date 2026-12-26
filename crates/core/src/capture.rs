@@ -1614,11 +1614,13 @@ fn follow_microphones<S: MicrophoneSource<Microphone = CaptureInput>>(
         recovery.close(retired);
         if let Some(input) = input {
             input.gate.open.store(true, Ordering::SeqCst);
-            safety_guard.extend();
             return true;
         }
         // Start the first attempt now, and not in the next round of the loop.
         recovery.poll(input, queue.started, now);
+    }
+    if recovery.has_come_back() {
+        safety_guard.extend();
     }
     log_lost_audio(recovery, queue);
     // The first packet of the next microphone is a little older than now.
@@ -2881,6 +2883,8 @@ fn keep_microphone<S: MicrophoneSource<Microphone = AudioStream>>(
         let origin = voice.as_ref().map(|_| origin);
         slots.change_microphone(retired.as_ref(), origin, crate::streaming::is_mic_muted);
         recovery.close(retired);
+    }
+    if recovery.has_come_back() {
         safety_guard.extend();
     }
 }
@@ -2898,6 +2902,8 @@ fn keep_call_side<S: MicrophoneSource<Microphone = CallSide>>(
     if let Some(retired) = recovery.poll(side, origin, now) {
         slots.change_call_side(retired.as_ref());
         recovery.close(retired);
+    }
+    if recovery.has_come_back() {
         safety_guard.extend();
     }
 }

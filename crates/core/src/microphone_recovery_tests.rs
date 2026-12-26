@@ -155,6 +155,8 @@ struct Recording {
     /// The first sample of the call side.
     origin: Instant,
     now: Instant,
+    /// How many times the silence stop began again.
+    came_back: u32,
 }
 
 impl Recording {
@@ -168,6 +170,7 @@ impl Recording {
             microphone: None,
             origin: now,
             now,
+            came_back: 0,
         };
         recording.run(1_000);
         assert_eq!(recording.name(), Some(name));
@@ -182,6 +185,7 @@ impl Recording {
         let started = Instant::now();
         self.recovery
             .poll(&mut self.microphone, self.origin, self.now);
+        self.came_back += u32::from(self.recovery.has_come_back());
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "poll must not wait"
@@ -347,6 +351,25 @@ fn a_headset_that_opens_and_dies_at_once_does_not_keep_the_desk_microphone_away(
         on_desk > 900 && opened < 60,
         "{opened} streams in 60 s, {on_desk} of 1200 steps on the desk microphone"
     );
+}
+
+/// The recording stops by itself after a long silence. A new microphone begins that time
+/// again, but not one that only opens.
+#[test]
+fn only_a_microphone_that_works_counts_as_back() {
+    let mut recording = Recording::with("Headset");
+    recording.run(6_000);
+    recording.came_back = 0;
+    recording.windows.unplug("Headset");
+    recording.windows.plug_in("Headset", Device::Dies);
+    recording.run(60_000);
+    let opened = recording.windows.windows().streams.len();
+    assert!(opened > 5, "{opened} streams");
+    assert_eq!(recording.came_back, 0);
+    recording.windows.plug_in("Headset", Device::Works);
+    recording.time_until("Headset");
+    recording.run(30_000);
+    assert_eq!(recording.came_back, 1);
 }
 
 #[test]
