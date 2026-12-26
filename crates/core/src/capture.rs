@@ -2597,7 +2597,7 @@ impl Microphones {
         let mut others: Vec<_> = microphones()
             // An aggregate can hold the audio of the call. This process makes one itself.
             .filter(|(_, about)| about.interface_type() != cpal::InterfaceType::Aggregate)
-            .filter(|(_, about)| !is_system_audio_device_name(about.name()))
+            .filter(|(_, about)| can_stand_in(about.name()))
             .filter_map(|(device, _)| Some((device.id().ok()?, device)))
             .filter(|(id, _)| Some(id) != wanted.as_ref())
             .collect();
@@ -2618,6 +2618,11 @@ impl Microphones {
             None => Err(CaptureError::DeviceNotFound),
         }
     }
+}
+
+/// Whether an input can be a person's microphone. A virtual cable is an input as well.
+fn can_stand_in(name: &str) -> bool {
+    categorize_device(name, true, false, false) == DeviceCategory::Microphone
 }
 
 /// The description of a device. cpal panics when a driver does not answer as it
@@ -6599,6 +6604,23 @@ mod tests {
         let woke = origin + std::time::Duration::from_secs(3_600);
         slots.queue_voice(test_chunk(0, 0.1, woke), false);
         assert_eq!(slots.last_slot(), Some(49));
+    }
+
+    #[test]
+    fn a_virtual_cable_does_not_stand_in_for_a_microphone() {
+        for cable in [
+            "CABLE Output (VB-Audio Virtual Cable)",
+            "Stereo Mix (Realtek(R) Audio)",
+            "BlackHole 2ch",
+        ] {
+            assert!(!can_stand_in(cable), "{cable}");
+        }
+        for microphone in [
+            "Microphone Array (Realtek(R) Audio)",
+            "MacBook Pro Microphone",
+        ] {
+            assert!(can_stand_in(microphone), "{microphone}");
+        }
     }
 
     /// See `listed_device`. CI has no microphone.
