@@ -436,6 +436,19 @@ fn a_late_spell_that_ends_leaves_no_delay() {
     }
 }
 
+/// The output rests until the next reply, and then it is on time. A stream that begins
+/// again is placed by the clock at once, and nothing is cut for it.
+#[test]
+fn a_reply_after_a_late_spell_and_a_rest_is_on_time() {
+    for late in [290, 500, 900, 1_190] {
+        let mut recording = play_with_age(300, |_| (0.25, late));
+        recording.idle(ms(4_000 + late), ms(6_000 - late));
+        recording.play(ms(10_000), ms(1_000), 16_000, 0.75);
+        recording.assert_level_starts_at(0.75, ms(10_000));
+        assert_eq!(samples_of(&recording, 0.75), 16_000, "{late} ms");
+    }
+}
+
 /// A short soft sound is a part of a word and no pause.
 #[test]
 fn a_soft_sound_between_loud_ones_is_kept_after_a_late_spell() {

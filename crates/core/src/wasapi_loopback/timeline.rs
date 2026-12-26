@@ -32,7 +32,7 @@ const OLDEST_CAPTURE: Duration = Duration::from_millis(240);
 
 /// A device whose packets are too old for this long is always that late, and its
 /// timestamps are corrected by that delay. A single late burst is not a delay. The
-/// correction ends when the packets are on time for as long.
+/// correction ends when the packets are on time for as long, or at once after a pause.
 const STEADY_DELAY: Duration = Duration::from_millis(200);
 
 /// Packets younger than this are on time again. It is much less than `OLDEST_CAPTURE`,
@@ -218,10 +218,12 @@ impl LoopbackTimeline {
         let age = age.unwrap_or_default();
         let too_late = age.saturating_sub(self.delay) > OLDEST_CAPTURE;
         let on_time = age < ON_TIME || age + NEWEST_CAPTURE < self.delay;
+        // After a pause, no sound goes on that a new delay could cut.
+        let ends_now = self.realign && !too_late;
         if !too_late && (!on_time || self.delay.is_zero()) {
             self.unfit_since = None;
-        } else if now.saturating_duration_since(*self.unfit_since.get_or_insert(now))
-            >= STEADY_DELAY
+        } else if ends_now
+            || now.saturating_duration_since(*self.unfit_since.get_or_insert(now)) >= STEADY_DELAY
         {
             let delay = if age > OLDEST_CAPTURE {
                 age.saturating_sub(packet.length())
