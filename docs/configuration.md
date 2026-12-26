@@ -22,6 +22,7 @@ alternatives.
 # Or: $XDG_CONFIG_HOME/minutes/config.toml when XDG_CONFIG_HOME is set
 
 [recording]
+# mic_silence_notice = true # Tell you when the microphone gives only silence.
 # Desktop preference; does not change CLI source routing:
 # desktop_audio_source = "microphone-and-system" # Or "microphone"
 # Optional CLI system capture on macOS 14.4+; BOTH this and sources.call are needed:
@@ -90,6 +91,7 @@ engine = "auto"           # "auto" (default — uses pyannote-rs if models downl
 
 [voice]
 # enabled = true          # Voice profile matching during diarization (default: true if enrolled)
+# live_names = true       # Names of enrolled voices in the live transcript. The finished meeting does not use this.
 # match_threshold = 0.65  # Cosine similarity threshold for voice matching (higher = stricter).
                           # If using embedding_model = "cam++-lm", lower this to ~0.1–0.2.
 

@@ -234,6 +234,9 @@ impl Default for PaletteConfig {
 pub struct VoiceConfig {
     /// Whether voice matching/identification is enabled at all.
     pub enabled: bool,
+    /// Whether live transcript lines get the names of enrolled voices while the
+    /// recording runs. The finished meeting does not use this. Default: true.
+    pub live_names: bool,
     /// Cosine-similarity threshold for matching an embedding to a profile.
     pub match_threshold: f32,
     /// Whether to write per-meeting `.embeddings` sidecars (512-d identity
@@ -264,6 +267,7 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            live_names: true,
             match_threshold: 0.65,
             // Current behavior: sidecars are written (local, 0600) so
             // enrollment-from-history works.
@@ -1177,6 +1181,9 @@ pub struct RecordingConfig {
     /// Seconds of continuous silence before auto-stopping the recording.
     /// Set to 0 to disable. Default: 1800 (30 minutes).
     pub silence_auto_stop_secs: u64,
+    /// Tell the user when the microphone gives only silence. Default: true.
+    /// Set false in a host that has its own notice.
+    pub mic_silence_notice: bool,
     /// Maximum recording duration in seconds. Auto-stops at this limit.
     /// Set to 0 to disable. Default: 28800 (8 hours).
     pub max_duration_secs: u64,
@@ -1225,6 +1232,7 @@ impl Default for RecordingConfig {
             silence_reminder_secs: 300,
             silence_threshold: 3,
             silence_auto_stop_secs: 1800,
+            mic_silence_notice: true,
             max_duration_secs: 28800,
             min_disk_space_mb: 500,
             device: None,

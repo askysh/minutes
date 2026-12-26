@@ -4060,7 +4060,7 @@ struct SidecarSpeakerIdWorker {
 #[cfg(feature = "whisper")]
 impl SidecarSpeakerIdWorker {
     fn spawn(config: Config) -> Self {
-        if !config.voice.enabled {
+        if !config.voice.enabled || !config.voice.live_names {
             return Self { tx: None };
         }
         let (tx, rx) = std::sync::mpsc::sync_channel::<SidecarSpeakerIdRequest>(1);
@@ -8462,5 +8462,17 @@ mod tests {
                 "expected LiveSpeakerAssigned backfill for line 3 -> SPEAKER_2"
             );
         });
+    }
+
+    #[cfg(feature = "whisper")]
+    #[test]
+    fn a_host_can_keep_names_out_of_the_live_transcript() {
+        let mut config = Config::default();
+        config.voice.live_names = false;
+        assert!(
+            config.voice.enabled,
+            "the finished meeting still gets names"
+        );
+        assert!(SidecarSpeakerIdWorker::spawn(config).tx.is_none());
     }
 }

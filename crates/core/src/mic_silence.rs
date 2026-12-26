@@ -222,6 +222,11 @@ impl MicSilenceDetector {
         }
     }
 
+    /// `None` when the user or the host does not want the notice.
+    pub fn for_config(config: &crate::config::RecordingConfig) -> Option<Self> {
+        config.mic_silence_notice.then(Self::default)
+    }
+
     pub fn is_alerting(&self) -> bool {
         self.alerting
     }
@@ -342,6 +347,14 @@ mod tests {
             }
         }
         events
+    }
+
+    #[test]
+    fn a_host_can_turn_the_notice_off() {
+        let mut config = crate::config::RecordingConfig::default();
+        assert!(MicSilenceDetector::for_config(&config).is_some());
+        config.mic_silence_notice = false;
+        assert!(MicSilenceDetector::for_config(&config).is_none());
     }
 
     #[test]
