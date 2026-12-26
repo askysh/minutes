@@ -1,8 +1,12 @@
 //! Final ASR for independently captured sources. Conservatively suppress long,
 //! near-verbatim microphone echoes contained in contemporaneous system speech.
-//! Short or uncertain matches stay. Source provenance is not a person's identity.
+//! When the times of two lines do not agree, the [sound](crate::echo_sound)
+//! must prove the echo. When the sound is the user's own, the line stays, also
+//! when words and times agree. Short or uncertain matches stay. Source
+//! provenance is not a person's identity.
 
 use crate::diarize::{CaptureSource, DiarizationResult};
+use crate::echo_sound::Heard;
 use crate::transcribe::{FilterStats, TranscribeResult};
 use crate::word_match::normalized_words;
 
@@ -144,7 +148,15 @@ fn echo_match(microphone: &[String], system: &[(&str, &SourceLine)]) -> EchoMatc
     previous[system.len()]
 }
 
-fn suppress_cross_source_echo(lines: &mut Vec<SourceLine>) -> usize {
+/// Whose sound the microphone holds from `start` to `end` seconds.
+pub(crate) type Listen<'a> = &'a mut dyn FnMut(f64, f64) -> Heard;
+
+/// Whether nearly all words of the microphone line are in the system speech.
+fn near_verbatim(matched: &EchoMatch, microphone_words: usize) -> bool {
+    matched.words as f64 / microphone_words as f64 >= 0.85 && microphone_words - matched.words <= 2
+}
+
+fn suppress_cross_source_echo(lines: &mut Vec<SourceLine>, listen: Listen) -> usize {
     const SLACK_SECS: f64 = 1.5;
     // The input is time-sorted. Untimed/invalid spans cannot establish echo.
     let system: Vec<_> = lines
@@ -182,14 +194,31 @@ fn suppress_cross_source_echo(lines: &mut Vec<SourceLine>) -> usize {
         let matched_window_words = matched.last_window_index - matched.first_window_index + 1;
         // Use only matched lines for containment; unrelated nearby system
         // speech must not extend the span to swallow a later read-back.
-        remove[index] = matched.words as f64 / microphone.len() as f64 >= 0.85
-            && microphone.len() - matched.words <= 2
+        let in_time = near_verbatim(&matched, microphone.len())
             // An LCS scattered through a longer sentence is not near-verbatim
             // echo. The matched system span can be at most two words longer
             // than the microphone line.
             && matched_window_words <= microphone.len() + 2
             && line.start >= matched.start - SLACK_SECS
             && line.end <= matched.end + SLACK_SECS;
+        if in_time {
+            // The user can say the same words at once, such as a number that
+            // is read back. Only the sound can tell that.
+            remove[index] = listen(line.start, line.end) != Heard::User;
+            continue;
+        }
+        // The start of a line can be seconds off, and one side can have words
+        // that the other side does not. Then the words must be in any system
+        // line that touches this one, and the sound must prove the echo.
+        let window: Vec<_> = system
+            .iter()
+            .filter(|(system, _)| {
+                system.end >= line.start - SLACK_SECS && system.start <= line.end + SLACK_SECS
+            })
+            .flat_map(|(system, words)| words.iter().map(|word| (word.as_str(), *system)))
+            .collect();
+        remove[index] = near_verbatim(&echo_match(&microphone, &window), microphone.len())
+            && listen(line.start, line.end) == Heard::Echo;
     }
     let suppressed = remove.iter().filter(|&&remove| remove).count();
     let mut remove = remove.into_iter();
@@ -201,6 +230,7 @@ pub(crate) fn merge_sources(
     voice: TranscribeResult,
     system: TranscribeResult,
     cross_source_echo_suppression: bool,
+    listen: Listen,
 ) -> (TranscribeResult, SourceTranscript) {
     let mut lines = source_lines(CaptureSource::Voice, &voice);
     lines.extend(source_lines(CaptureSource::System, &system));
@@ -208,7 +238,7 @@ pub(crate) fn merge_sources(
     // timings where available. Never flatten overlapping source utterances.
     lines.sort_by(|a, b| a.start.total_cmp(&b.start));
     let cross_source_echo_suppressed = if cross_source_echo_suppression {
-        suppress_cross_source_echo(&mut lines)
+        suppress_cross_source_echo(&mut lines, listen)
     } else {
         0
     };
@@ -360,6 +390,7 @@ mod tests {
             voice,
             system,
             crate::config::TranscriptionConfig::default().cross_source_echo_suppression,
+            &mut |_, _| Heard::Unsure,
         )
     }
 
@@ -684,6 +715,7 @@ mod tests {
             timed(&[(1.0, 3.0, "please send the revised proposal")]),
             timed(&[(1.0, 3.0, "please send the revised proposal")]),
             false,
+            &mut |_, _| Heard::Echo,
         );
         assert_eq!(merged.text,
             "[MICROPHONE 0:01.0] please send the revised proposal\n[SYSTEM 0:01.0] please send the revised proposal\n");
@@ -744,6 +776,38 @@ mod tests {
             ]),
         );
         assert_eq!(merged.stats.cross_source_echo_suppressed, 0);
+    }
+
+    #[test]
+    fn an_echo_with_other_times_goes_only_when_the_sound_proves_it() {
+        // The first system line starts four seconds before the microphone
+        // line, and the system has words that the microphone does not have.
+        let voice = [
+            (2.0, 5.0, "I will bring the ladder and the paint"),
+            (12.0, 20.0, "so the fence is done and nobody has to know it"),
+            (24.0, 26.0, "that is good news"),
+        ];
+        let system = [
+            (
+                8.0,
+                13.0,
+                "so the fence is a lot of work so the fence is done",
+            ),
+            (13.0, 20.0, "and nobody has to know it"),
+        ];
+        for (heard, kept) in [(Heard::Echo, 2), (Heard::Unsure, 3), (Heard::User, 3)] {
+            let mut asked = Vec::new();
+            let (merged, sources) =
+                super::merge_sources(timed(&voice), timed(&system), true, &mut |start, end| {
+                    asked.push((start, end));
+                    heard
+                });
+            // The sound is read only for a line that has the words.
+            assert_eq!(asked, [(12.0, 20.0)]);
+            assert_eq!(merged.stats.cross_source_echo_suppressed, 3 - kept);
+            let of_user = |line: &&SourceLine| line.source == CaptureSource::Voice;
+            assert_eq!(sources.lines.iter().filter(of_user).count(), kept);
+        }
     }
 
     #[test]

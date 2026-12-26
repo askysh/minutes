@@ -48,7 +48,25 @@ actually matched, plus or minus 1.5 seconds. Only microphone lines are removed;
 system lines, short replies such as "yes", untimed lines and uncertain matches
 remain. Comparisons lowercase words and trim surrounding punctuation. Whole-second
 chunk timestamps and inferred ends limit precision; this is a text heuristic,
-not proof of acoustic echo. Simultaneous near-verbatim speech can still match.
+not proof of acoustic echo. So the sound has a veto: when fewer than half of the
+quarter seconds that can be heard in the microphone are a copy of the system
+track, the line is the user's own and stays. That keeps a number that the user
+reads back at once, and the same words said at the same time.
+
+A line whose times do not fit is compared by sound. Whisper can start a line
+seconds too early, and a system line can have extra words. The same share of the
+microphone words must then be in the system lines that touch the microphone
+line, and every quarter of a second that can be heard in the microphone must be
+a copy of the system track at one steady delay of up to 500 ms (`echo_sound.rs`).
+After a device change each track goes on in whole slots of 100 ms, so an echo can
+also be up to 60 ms early. Then the microphone must also be much quieter than the
+system track, because the user's own voice can come back from the other side. An
+echo that is earlier than that stays: at the start of a Mac recording one side
+can be up to 300 ms from its place. A word that the user adds has no match, so
+the line stays.
+The line also stays when the times of a line cover a sound of the user, when a
+track cannot be read, or when the line is longer than two minutes. The sound has
+a limit: a word of the user over an echo that is about as loud still matches.
 
 Set `transcription.cross_source_echo_suppression = false` to retain all source
 lines, including echo duplicates. The `cross_source_echo_suppressed` counter and
