@@ -2676,8 +2676,12 @@ fn transcribe_independent_stems(
         system_diagnosis = system.stats.diagnosis(),
         "independent source transcription diagnostics"
     );
-    let (transcription, sources) =
-        crate::source_transcript::merge_sources(voice, system, cross_source_echo_suppression);
+    let (transcription, sources) = crate::source_transcript::merge_sources(
+        voice,
+        system,
+        cross_source_echo_suppression,
+        &mut |start, end| heard_by_the_microphone(stems, start, end),
+    );
     tracing::info!(
         cross_source_echo_suppression,
         cross_source_echo_suppressed = transcription.stats.cross_source_echo_suppressed,
@@ -2687,6 +2691,22 @@ fn transcribe_independent_stems(
         transcription,
         sources: Some(sources),
     })
+}
+
+/// Whose sound the microphone holds in this part of the meeting. A track that
+/// cannot be read proves nothing.
+fn heard_by_the_microphone(
+    stems: &diarize::StemPaths,
+    start: f64,
+    end: f64,
+) -> crate::echo_sound::Heard {
+    match crate::echo_sound::LineSound::read(&stems.voice, &stems.system, start, end) {
+        Ok(sound) => sound.heard(),
+        Err(error) => {
+            tracing::warn!(%error, "tracks not compared for an echo; only the words decide");
+            crate::echo_sound::Heard::Unsure
+        }
+    }
 }
 
 /// Prepare the input handed to the transcription coordinator, working around
@@ -15564,6 +15584,146 @@ mod prepare_transcription_input_tests {
             );
             assert_eq!(result.transcription.text.contains("[MICROPHONE "), !enabled);
             assert!(result.transcription.text.contains("[SYSTEM "));
+        }
+    }
+
+    #[test]
+    fn a_line_that_the_microphone_heard_from_the_loudspeaker_is_dropped() {
+        let (_dir, mov) = fake_native_call_capture("loudspeaker");
+        let PreparedTranscriptionInput::IndependentStems(stems) =
+            prepare_transcription_input_for_content(&mov, None, ContentType::Meeting).unwrap()
+        else {
+            panic!("independent stems required");
+        };
+        // The microphone has the system sound 15 ms later, and then its own.
+        let mut state = 7u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from(state >> 16) / 65_536.0 - 0.5
+        };
+        let system: Vec<f64> = (0..6 * 16_000).map(|_| noise()).collect();
+        let voice = |n: usize| match n {
+            0..240 => 0.0,
+            240..96_000 => system[n - 240] * 0.3,
+            _ => noise(),
+        };
+        let voice: Vec<f64> = (0..12 * 16_000).map(voice).collect();
+        for (path, samples) in [(&stems.voice, &voice), (&stems.system, &system)] {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut out = hound::WavWriter::create(path, spec).unwrap();
+            for sample in samples {
+                out.write_sample((sample * 16_000.0) as i16).unwrap();
+            }
+            out.finalize().unwrap();
+        }
+        // The microphone line starts too early, as lines of Whisper do. The
+        // user says the same sentence again later, and that one stays.
+        let result = transcribe_independent_stems(&stems, true, |path| {
+            let (text, secs) = if path == stems.voice {
+                let said = "the fence needs a new gate";
+                (format!("[0:00] {said}\n[0:06] {said}"), 12.0)
+            } else {
+                ("[0:03] the fence needs a new gate".to_string(), 6.0)
+            };
+            Ok(crate::transcribe::TranscribeResult {
+                text,
+                stats: crate::transcribe::FilterStats {
+                    audio_duration_secs: secs,
+                    ..Default::default()
+                },
+                segments: vec![],
+                acoustic_confidence: Vec::new(),
+                detected_language: None,
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            result.transcription.text,
+            "[SYSTEM 0:03] the fence needs a new gate\n\
+             [MICROPHONE 0:06] the fence needs a new gate\n"
+        );
+    }
+
+    /// Noise that comes and goes, as speech does. Each seed is another voice.
+    fn talk(seed: u32, secs: usize) -> Vec<f64> {
+        let mut state = seed;
+        (0..secs * 16_000)
+            .map(|n| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let syllable = (n as f64 / 16_000.0 * 9.0 + f64::from(seed)).sin();
+                (f64::from(state >> 16) / 65_536.0 - 0.5) * (0.6 + 0.4 * syllable)
+            })
+            .collect()
+    }
+
+    fn write_track(path: &Path, samples: &[f64]) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut out = hound::WavWriter::create(path, spec).unwrap();
+        for sample in samples {
+            out.write_sample((sample * 16_000.0) as i16).unwrap();
+        }
+        out.finalize().unwrap();
+    }
+
+    #[test]
+    fn the_same_words_from_the_user_stay_when_the_sound_is_the_user() {
+        let (_dir, mov) = fake_native_call_capture("same-words");
+        let PreparedTranscriptionInput::IndependentStems(stems) =
+            prepare_transcription_input_for_content(&mov, None, ContentType::Meeting).unwrap()
+        else {
+            panic!("independent stems required");
+        };
+        let number = "four seven one nine two";
+        let silence = |secs: usize| vec![0.0; secs * 16_000];
+        let user =
+            |start: usize, secs: usize| [silence(start), talk(99, secs), silence(1)].concat();
+        let echo = |of: &[f64]| -> Vec<f64> {
+            let late = vec![0.0; 240];
+            late.into_iter().chain(of.iter().map(|s| s * 0.3)).collect()
+        };
+        let quick = [silence(3), talk(7, 1), silence(2)].concat();
+        let slow = [silence(1), talk(7, 3), silence(2)].concat();
+        // The system track with the start of its line, the microphone track
+        // with the start and the end of its line, and whether it stays.
+        for (name, other, other_start, voice, start, end, stays) in [
+            ("read back at once", &quick, 3, user(4, 1), 4, 5, true),
+            ("said at the same time", &slow, 1, user(1, 3), 1, 4, true),
+            ("an echo", &slow, 1, echo(&slow), 1, 4, false),
+            ("a quick echo", &quick, 3, echo(&quick), 3, 4, false),
+        ] {
+            let system_text = format!("[0:0{other_start}] {number}\n[0:04] and the street");
+            write_track(&stems.voice, &voice);
+            write_track(&stems.system, other);
+            let voice_text = format!("[0:0{start}] {number}\n[0:0{end}] thanks");
+            let result = transcribe_independent_stems(&stems, true, |path| {
+                Ok(crate::transcribe::TranscribeResult {
+                    text: if path == stems.voice {
+                        voice_text.clone()
+                    } else {
+                        system_text.clone()
+                    },
+                    stats: crate::transcribe::FilterStats {
+                        audio_duration_secs: 8.0,
+                        ..Default::default()
+                    },
+                    segments: vec![],
+                    acoustic_confidence: Vec::new(),
+                    detected_language: None,
+                })
+            })
+            .unwrap();
+            let line = format!("[MICROPHONE 0:0{start}] {number}");
+            assert_eq!(result.transcription.text.contains(&line), stays, "{name}");
         }
     }
 

@@ -153,6 +153,7 @@ pub mod dictation_context;
 mod dictation_disfluency;
 pub mod dictation_experience;
 pub mod dictation_memory;
+mod echo_sound;
 pub(crate) mod engine_process;
 mod process_reaper;
 pub use process_reaper::spawn_reaped;
