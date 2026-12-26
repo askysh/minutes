@@ -2235,7 +2235,8 @@ impl DualSourceSlots {
     fn queue_system(&mut self, chunk: AudioChunk) {
         // Less than this is zero in the file.
         let sounds = |sample: &f32| sample.abs() >= 1.0 / 32_768.0;
-        self.call_goes_on |= self.voice_missing && chunk.samples.iter().any(sounds);
+        self.call_goes_on |=
+            cfg!(target_os = "windows") && self.voice_missing && chunk.samples.iter().any(sounds);
         if self.by_time.is_some() {
             return self.queue_by_time(chunk, CALL);
         }
@@ -2943,7 +2944,8 @@ impl MicrophoneSource for CallSource {
 /// works still counts, because the guard hears the mix.
 ///
 /// Some drivers of Windows apply the volume first, so a call can be too faint for the guard.
-/// While no microphone works, each sound of the call counts.
+/// While no microphone works, each sound of the call counts there. A tap of macOS records
+/// before the volume, so faint noise of an app must not keep a recording open.
 #[cfg(feature = "streaming")]
 fn keep_microphone<S: MicrophoneSource<Microphone = AudioStream>>(
     recovery: &mut MicrophoneRecovery<S>,
