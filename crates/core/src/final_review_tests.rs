@@ -916,6 +916,25 @@ fn a_device_that_comes_back_keeps_the_recording() {
     assert_eq!(stops_with_call_sides(630, Duration::from_secs(3_600)), None);
 }
 
+/// The tap breaks while nothing plays, and then somebody speaks. Until the next question,
+/// that looks like a pause.
+#[test]
+fn a_tap_that_broke_in_a_pause_is_noticed_soon() {
+    static PLAYS: AtomicBool = AtomicBool::new(false);
+    let mut quiet = Quiet::new();
+    let mut time_until = |rests: bool| {
+        let since = Instant::now();
+        while quiet.rests(1, || PLAYS.load(Ordering::Relaxed)) != rests {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        since.elapsed()
+    };
+    time_until(true);
+    PLAYS.store(true, Ordering::Relaxed);
+    let noticed = time_until(false);
+    assert!(noticed < Duration::from_millis(1_200), "{noticed:?}");
+}
+
 /// The four tests below fail on d4648a72.
 const AUDIO_THAT_IS_LATE: &str = "16000 1 16000 1 0 1000 0";
 
