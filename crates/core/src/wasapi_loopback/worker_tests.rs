@@ -14,6 +14,10 @@ enum Answer {
     NoDevice,
     Error,
     Hang,
+    /// Opens after this time.
+    Slow(&'static str, Duration),
+    /// Another device than the one to follow.
+    StandIn(&'static str),
     /// RPC_E_CHANGED_MODE on the thread that got this answer first, always.
     BadThread(&'static str),
 }
@@ -48,12 +52,21 @@ impl LoopbackSource for FakeSource {
     ) -> Result<(FakeStream, String), OpenError> {
         let index = (stream.generation as usize - 1).min(self.answers.len() - 1);
         let here = std::thread::current().id();
-        match self.answers[index].clone() {
+        let answer = self.answers[index].clone();
+        match answer {
+            Answer::Slow(_, time) => std::thread::sleep(time),
+            Answer::StandIn(_) => events.send(LoopbackEvent::StandsIn { stream }).unwrap(),
+            _ => {}
+        }
+        match answer {
             Answer::BadThread(_) if *self.bad_thread.get_or_init(|| here) == here => {
                 let reason = "Cannot change thread mode after it is set.";
                 Err(OpenError::Failed(reason.into()))
             }
-            Answer::Device(name) | Answer::BadThread(name) => {
+            Answer::Device(name)
+            | Answer::BadThread(name)
+            | Answer::Slow(name, _)
+            | Answer::StandIn(name) => {
                 self.opened.send((stream, events)).unwrap();
                 let closed = self.closed.clone();
                 Ok((FakeStream { stream, closed }, name.into()))
@@ -72,6 +85,7 @@ impl LoopbackSource for FakeSource {
 }
 
 struct Fixture {
+    origin: Instant,
     capture: Result<LoopbackCapture, OpenError>,
     chunks: Receiver<AudioChunk>,
     opened: Receiver<(StreamId, Sender<LoopbackEvent>)>,
@@ -103,15 +117,28 @@ fn start_both(
         closed: closed_tx.clone(),
         bad_thread: Arc::clone(&bad_thread),
     };
-    let capture = LoopbackCapture::start(source, sink, Instant::now(), missing, move |notice| {
+    let origin = Instant::now();
+    let capture = LoopbackCapture::start(source, sink, origin, missing, move |notice| {
         heard.lock().unwrap().push(notice.clone());
     });
     Fixture {
+        origin,
         capture,
         chunks,
         opened,
         closed,
         notices,
+    }
+}
+
+/// The first stream that opened reports `errors` errors.
+fn fail_the_first_stream(opened: &Receiver<(StreamId, Sender<LoopbackEvent>)>, errors: usize) {
+    let (stream, events) = opened.recv_timeout(PATIENCE).unwrap();
+    for _ in 0..errors {
+        let reason = "changed".into();
+        events
+            .send(LoopbackEvent::StreamFailed { stream, reason })
+            .unwrap();
     }
 }
 
@@ -137,6 +164,7 @@ fn an_idle_device_gives_silent_chunks_until_the_capture_is_dropped() {
         let chunk = fixture.chunks.recv_timeout(PATIENCE).unwrap();
         assert_eq!((chunk.index, chunk.rms), (index, 0.0));
     }
+    assert_eq!(capture.origin(), fixture.origin);
     assert!(!capture.is_lost());
     drop(capture);
     assert_eq!(fixture.closed.recv_timeout(PATIENCE), Ok(default(1)));
@@ -150,13 +178,7 @@ fn a_failed_stream_is_replaced_and_the_device_name_follows() {
     let answers = vec![Answer::Device("Speakers"), Answer::Device("Headphones")];
     let fixture = start(answers, MissingDevice::Refuse);
     let capture = fixture.capture.unwrap();
-    let (stream, events) = fixture.opened.recv_timeout(PATIENCE).unwrap();
-    for _ in 0..2 {
-        let reason = "changed".into();
-        events
-            .send(LoopbackEvent::StreamFailed { stream, reason })
-            .unwrap();
-    }
+    fail_the_first_stream(&fixture.opened, 2);
     wait_until("the new device", || {
         capture.device().as_deref() == Some("Headphones")
     });
@@ -173,11 +195,7 @@ fn an_error_that_belongs_to_one_thread_does_not_last() {
     let answers = vec![Answer::Device("Speakers"), Answer::BadThread("Headphones")];
     let fixture = start(answers, MissingDevice::Refuse);
     let capture = fixture.capture.unwrap();
-    let (stream, events) = fixture.opened.recv_timeout(PATIENCE).unwrap();
-    let reason = "changed".into();
-    events
-        .send(LoopbackEvent::StreamFailed { stream, reason })
-        .unwrap();
+    fail_the_first_stream(&fixture.opened, 1);
     wait_until("the new device", || {
         capture.device().as_deref() == Some("Headphones")
     });
@@ -192,14 +210,46 @@ fn an_open_call_that_hangs_does_not_stop_the_next_one() {
     ];
     let fixture = start(answers, MissingDevice::Refuse);
     let capture = fixture.capture.unwrap();
-    let (stream, events) = fixture.opened.recv_timeout(PATIENCE).unwrap();
-    let reason = "changed".into();
-    events
-        .send(LoopbackEvent::StreamFailed { stream, reason })
-        .unwrap();
+    fail_the_first_stream(&fixture.opened, 1);
     wait_until("the new device", || {
         capture.device().as_deref() == Some("Headphones")
     });
+}
+
+#[test]
+fn a_slow_device_takes_over_from_the_one_that_stands_in() {
+    let answers = vec![
+        Answer::Device("Speakers"),
+        Answer::Slow("Headphones", Duration::from_millis(3_500)),
+        Answer::StandIn("Monitor"),
+    ];
+    let fixture = start(answers, MissingDevice::Refuse);
+    let capture = fixture.capture.unwrap();
+    fail_the_first_stream(&fixture.opened, 1);
+    for device in ["Monitor", "Headphones"] {
+        wait_until(device, || capture.device().as_deref() == Some(device));
+    }
+    assert_eq!(fixture.closed.recv_timeout(PATIENCE), Ok(default(1)));
+    assert_eq!(fixture.closed.recv_timeout(PATIENCE), Ok(default(3)));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(fixture.closed.is_empty(), "the slow one stays open");
+    assert_eq!(capture.device().as_deref(), Some("Headphones"));
+}
+
+#[test]
+fn a_slow_device_that_nobody_wants_any_more_is_closed() {
+    let answers = vec![
+        Answer::Device("Speakers"),
+        Answer::Slow("Headphones", Duration::from_millis(3_000)),
+        Answer::Device("Speakers"),
+    ];
+    let fixture = start(answers, MissingDevice::Refuse);
+    let _capture = fixture.capture.unwrap();
+    fail_the_first_stream(&fixture.opened, 1);
+    for generation in [1, 2] {
+        let closed = fixture.closed.recv_timeout(PATIENCE);
+        assert_eq!(closed, Ok(default(generation)));
+    }
 }
 
 #[test]
@@ -207,11 +257,7 @@ fn stopping_does_not_wait_for_an_open_call_that_hangs() {
     let answers = vec![Answer::Device("Speakers"), Answer::Hang];
     let fixture = start(answers, MissingDevice::Refuse);
     let capture = fixture.capture.unwrap();
-    let (stream, events) = fixture.opened.recv_timeout(PATIENCE).unwrap();
-    let reason = "changed".into();
-    events
-        .send(LoopbackEvent::StreamFailed { stream, reason })
-        .unwrap();
+    fail_the_first_stream(&fixture.opened, 1);
     // Silence keeps flowing while Windows does not answer.
     wait_until("ten chunks", || fixture.chunks.len() >= 10);
     let stopping = Instant::now();
@@ -248,11 +294,7 @@ fn a_communications_device_that_hangs_does_not_delay_the_default() {
     let answers = vec![Answer::Device("Speakers"), Answer::Device("Headphones")];
     let fixture = start_both(answers, vec![Answer::Hang], MissingDevice::Refuse);
     let capture = fixture.capture.unwrap();
-    let (stream, events) = fixture.opened.recv_timeout(PATIENCE).unwrap();
-    let reason = "changed".into();
-    events
-        .send(LoopbackEvent::StreamFailed { stream, reason })
-        .unwrap();
+    fail_the_first_stream(&fixture.opened, 1);
     wait_until("the new default", || {
         capture.device().as_deref() == Some("Headphones")
     });
@@ -294,11 +336,7 @@ fn a_device_that_works_after_many_hanging_calls_is_recorded_again() {
     let capture = fixture.capture.unwrap();
     let chunks = fixture.chunks;
     std::thread::spawn(move || chunks.iter().for_each(drop));
-    let (stream, events) = fixture.opened.recv_timeout(PATIENCE).unwrap();
-    let reason = "changed".into();
-    events
-        .send(LoopbackEvent::StreamFailed { stream, reason })
-        .unwrap();
+    fail_the_first_stream(&fixture.opened, 1);
     let deadline = Instant::now() + Duration::from_secs(100);
     while capture.device().as_deref() != Some("Headphones") {
         assert!(Instant::now() < deadline, "never recorded again");

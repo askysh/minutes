@@ -214,6 +214,8 @@ impl<S: LoopbackSource, F: Fn(Role) -> S> Pump<F> {
             .look_for_a_new_device(now, || (self.source)(Role::Default));
         self.communications
             .look_for_a_new_device(now, || (self.source)(Role::Communications));
+        self.default.settle(&mut self.engine);
+        self.communications.settle(&mut self.engine);
         let openers = [&self.default.current, &self.communications.current];
         for opener in openers.into_iter().flatten() {
             if opener.thread.is_finished() && self.engine.is_running(opener.stream) {
@@ -227,7 +229,8 @@ impl<S: LoopbackSource, F: Fn(Role) -> S> Pump<F> {
         *self.shared.origin() = Some(self.engine.origin());
     }
 
-    /// Replaces the opener of this role. The old one closes its stream then.
+    /// Replaces the opener of this role. The old one closes its stream then, except when
+    /// it is late and can still win.
     fn open(&mut self, stream: StreamId) {
         let role = match stream.role {
             Role::Default => &mut self.default,
@@ -244,7 +247,12 @@ impl<S: LoopbackSource, F: Fn(Role) -> S> Pump<F> {
             }
         };
         match opener {
-            Ok(opener) => role.current = Some(opener),
+            Ok(opener) => {
+                let old = role.current.replace(opener);
+                if let Some(late) = old.filter(|old| self.engine.is_late(old.stream)) {
+                    role.late = Some(late);
+                }
+            }
             Err(error) => {
                 let event = LoopbackEvent::OpenFailed { stream, error };
                 self.engine.handle(event, Instant::now());
@@ -270,6 +278,8 @@ impl<S: LoopbackSource, F: Fn(Role) -> S> Pump<F> {
 /// What the pump keeps for one role.
 struct RoleOpener {
     current: Option<Opener>,
+    /// Still opens the wanted device, while `current` has another one.
+    late: Option<Opener>,
     limit: ThreadLimit,
     asking: BackgroundOpen<Option<String>>,
     followed: Option<String>,
@@ -279,9 +289,19 @@ impl RoleOpener {
     fn new() -> Self {
         Self {
             current: None,
+            late: None,
             limit: ThreadLimit::new(),
             asking: BackgroundOpen::new(),
             followed: None,
+        }
+    }
+
+    /// The late opener takes over when its device is open, and it ends when that device
+    /// is not wanted any more.
+    fn settle(&mut self, engine: &mut LoopbackEngine) {
+        let ended = self.late.take_if(|late| !engine.is_late(late.stream));
+        if let Some(late) = ended.filter(|late| engine.is_running(late.stream)) {
+            self.current = Some(late);
         }
     }
 

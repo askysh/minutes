@@ -243,6 +243,11 @@ impl LoopbackEngine {
         }
     }
 
+    /// Whether `stream` takes long to open, and can still take over from a stand-in.
+    pub(crate) fn is_late(&mut self, stream: StreamId) -> bool {
+        self.lane(stream).recovery.is_late(stream.generation)
+    }
+
     /// Whether `stream` is open and in use.
     pub(crate) fn is_running(&mut self, stream: StreamId) -> bool {
         let recovery = &self.lane(stream).recovery;

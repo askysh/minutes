@@ -540,6 +540,41 @@ fn a_device_that_stands_in_is_not_said_to_be_the_followed_one() {
     );
 }
 
+#[test]
+fn a_slow_output_is_recorded_as_soon_as_it_opens() {
+    let mut session = Session::running();
+    session.fail(default(1));
+    session.idle(2_600);
+    let (slow, stand_in) = (default(2), session.last_open(Role::Default));
+    assert_ne!(slow, stand_in);
+    session.send(LoopbackEvent::StandsIn { stream: stand_in });
+    session.open(stand_in, "Monitor");
+    session.play(stand_in, 400, 0.5);
+    session.open(slow, "Speakers");
+    let opened_ms = session.now_ms;
+    session.play_all(&[(slow, 0.25), (stand_in, 0.5)], 5_000);
+    session.idle(1_000);
+    assert_eq!(session.level_at(opened_ms - 200), 0.5);
+    assert_eq!(session.level_at(opened_ms + 200), 0.25);
+    assert_eq!(session.engine.device().as_deref(), Some("Speakers"));
+    assert_eq!(session.last_open(Role::Default), stand_in);
+    session.assert_even_chunks();
+    let device = "Speakers".into();
+    assert_eq!(session.notices.last(), Some(&Notice::Following { device }));
+}
+
+/// The late output is no longer the wanted one when that one works already.
+#[test]
+fn an_output_that_opens_after_the_wanted_one_is_ignored() {
+    let mut session = Session::running();
+    session.fail(default(1));
+    session.idle(2_600);
+    let last = session.last_open(Role::Default);
+    session.open(last, "Headphones");
+    session.open(default(2), "Speakers");
+    assert_eq!(session.engine.device().as_deref(), Some("Headphones"));
+}
+
 /// The log of the lost parts needs it, because the recording does not have that time.
 #[test]
 fn sleep_is_told_once_with_its_length() {

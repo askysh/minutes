@@ -71,8 +71,15 @@ impl Lane {
 
     /// Returns false for a stream that is no longer wanted.
     pub(crate) fn opened(&mut self, generation: u64, device: String, now: Instant) -> bool {
+        let replaces = matches!(self.recovery.phase(), Phase::Running { .. });
         let wanted = self.recovery.opened(generation, now);
         if wanted {
+            if replaces {
+                self.timeline.realign();
+            }
+            if self.stand_in != Some(generation) {
+                self.recovery.forget_late();
+            }
             self.device = Some(device);
         }
         wanted
