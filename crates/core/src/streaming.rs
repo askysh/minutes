@@ -428,6 +428,13 @@ impl AudioStream {
         lost.into_iter()
     }
 
+    /// Sets the grid of a microphone that keeps to the clock and has sent nothing yet.
+    pub(crate) fn join(&self, grid: Instant) {
+        if let Input::Clocked(input) = &self.input {
+            lock(input).clock.join(grid);
+        }
+    }
+
     /// Sends the audio that still waits after a stall. Call it before the last read.
     pub(crate) fn finish(&self) {
         if let Input::Clocked(input) = &self.input {

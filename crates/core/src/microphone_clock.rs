@@ -45,7 +45,7 @@ pub(crate) fn chunk_time(origin: Instant, index: u64) -> Instant {
 
 pub(crate) struct MicrophoneClock {
     /// The first sample goes to its place in a chunk that begins a whole number of
-    /// chunks after this time.
+    /// chunks after this time. It can be set until the first sample arrives.
     grid: Option<Instant>,
     /// When sample zero was captured, and the last callback.
     running: Option<(Instant, Instant)>,
@@ -86,6 +86,11 @@ impl MicrophoneClock {
             waiting: None,
             lost: None,
         }
+    }
+
+    /// Sets the grid, if there is none yet.
+    pub(crate) fn join(&mut self, grid: Instant) {
+        self.grid.get_or_insert(grid);
     }
 
     /// The silence that went in since the last call, in place of audio that a pause has
@@ -179,7 +184,8 @@ impl MicrophoneClock {
         let count = samples.len() as i64;
         let length = Duration::from_micros(count.unsigned_abs() * 1_000_000 / 16_000);
         let start = now.checked_sub(length).unwrap_or(now);
-        if let Some(grid) = self.grid.take() {
+        let grid = self.grid.filter(|_| self.running.is_none());
+        if let Some(grid) = grid {
             let into_chunk = start.saturating_duration_since(grid).as_micros() % 100_000;
             let missing = into_chunk as i64 * SAMPLES_PER_SECOND / 1_000_000;
             let origin = start.checked_sub(Duration::from_micros(into_chunk as u64));

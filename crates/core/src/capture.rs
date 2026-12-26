@@ -2488,23 +2488,22 @@ fn first_chunks(
     Some(())
 }
 
-/// When the first sample in `voice` was captured. It leaves the sample in the
-/// channel. `None` if none came within `limit`, or if `give_up` says so.
+/// Waits until `first_sample` has a time. `None` if none came within `limit`, or if
+/// `give_up` says so.
 #[cfg(feature = "streaming")]
 fn first_sample_time(
-    voice: &Receiver<AudioChunk>,
+    first_sample: impl Fn() -> Option<Instant>,
     limit: std::time::Duration,
     give_up: impl Fn() -> bool,
 ) -> Option<Instant> {
     let waiting = Instant::now();
-    while voice.is_empty() {
-        if waiting.elapsed() >= limit || give_up() {
-            return None;
+    loop {
+        let first = first_sample();
+        if first.is_some() || waiting.elapsed() >= limit || give_up() {
+            return first;
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    let now = Instant::now();
-    Some(now.checked_sub(CHUNK_AGE).unwrap_or(now))
 }
 
 /// Whole slots between the start of the recording and a microphone that was late.
@@ -2663,7 +2662,7 @@ impl MicrophoneSource for CallMicrophones {
         };
         let give_up = || self.stop.load(Ordering::Relaxed) || stream.has_error();
         let heard = if self.on_clock {
-            first_sample_time(&stream.receiver, NO_FIRST_AUDIO, give_up).map(drop)
+            first_sample_time(|| stream.first_audio(), NO_FIRST_AUDIO, give_up).map(drop)
         } else {
             first_chunks(&stream.receiver, NO_FIRST_AUDIO, give_up)
         };
@@ -2948,19 +2947,19 @@ fn record_to_wav_dual_source(
     let system_stream = if on_clock {
         // The voice stem begins with the first sample that the microphone delivers,
         // so the call side begins at that same moment.
-        let voice = &voice_stream.as_ref().expect("voice stream").receiver;
-        let first = first_sample_time(voice, START_LIMIT, || stop_flag.load(Ordering::Relaxed));
-        if first.is_none() && !stop_flag.load(Ordering::Relaxed) {
+        let voice = voice_stream.as_ref().expect("voice stream");
+        let give_up = || stop_flag.load(Ordering::Relaxed) || voice.has_error();
+        first_sample_time(|| voice.first_audio(), START_LIMIT, give_up);
+        // A microphone that starts after this moment joins the call side.
+        let now = Instant::now();
+        voice.join(now);
+        if voice.first_audio().is_none() && !stop_flag.load(Ordering::Relaxed) {
             report_capture(
                 "microphone_late",
                 "The microphone is slow to start. The call side is recorded already, and the microphone joins at the right time.",
             );
         }
-        // The clock of the microphone knows it better than the arrival of the chunk.
-        let began = voice_stream.as_ref().and_then(Microphone::first_audio);
-        system_origin = first
-            .map(|arrived| began.unwrap_or(arrived))
-            .unwrap_or_else(Instant::now);
+        system_origin = voice.first_audio().unwrap_or(now);
         slots.clock_origin = Some(system_origin);
         system_backend.start_at(system_tx, system_origin)?
     } else {
@@ -5983,36 +5982,19 @@ mod tests {
         use std::time::Duration;
 
         // A Bluetooth headset needs about a second to switch its microphone on.
-        let (sender, receiver) = crossbeam_channel::bounded(64);
-        let microphone = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            let chunk = AudioChunk {
-                samples: vec![0.0; DUAL_SOURCE_SLOT_SAMPLES],
-                rms: 0.0,
-                timestamp: Instant::now(),
-                index: 0,
-                source: crate::streaming::SourceRole::Voice,
-            };
-            sender.send(chunk).unwrap();
-            Instant::now() - Duration::from_millis(100)
-        });
-        let running = || false;
-        let start = first_sample_time(&receiver, Duration::from_secs(5), running).unwrap();
-        let expected = microphone.join().unwrap();
-        let error = start.max(expected) - start.min(expected);
-        assert!(error < Duration::from_millis(60), "{error:?}");
-        assert_eq!(receiver.len(), 1, "the mixer still gets the chunk");
+        let started = Instant::now();
+        let expected = started + Duration::from_millis(300);
+        let first = || (Instant::now() >= expected).then_some(expected);
+        let limit = Duration::from_secs(5);
+        assert_eq!(first_sample_time(first, limit, || false), Some(expected));
 
         // A microphone that never delivers must not hold up the other side, and a
         // recording that stops does not wait for it at all.
-        let (_silent, receiver) = crossbeam_channel::bounded(64);
         let limit = Duration::from_millis(100);
-        assert_eq!(first_sample_time(&receiver, limit, running), None);
+        assert_eq!(first_sample_time(|| None, limit, || false), None);
         let stopping = Instant::now();
-        assert_eq!(
-            first_sample_time(&receiver, Duration::from_secs(60), || true),
-            None
-        );
+        let limit = Duration::from_secs(60);
+        assert_eq!(first_sample_time(|| None, limit, || true), None);
         assert!(stopping.elapsed() < Duration::from_secs(1));
     }
 

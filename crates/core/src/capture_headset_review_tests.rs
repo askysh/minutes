@@ -124,6 +124,14 @@ impl Call {
         Self::with(start, now_ms, origin, microphone)
     }
 
+    /// The first microphone needs so long that the call side is recorded without it.
+    fn start_with_a_slow_microphone(late_ms: u64) -> Self {
+        let start = Instant::now();
+        let mut microphone = FakeMicrophone::new(48_000, Some(start));
+        microphone.awake_ms = late_ms;
+        Self::with(start, 0, start, microphone)
+    }
+
     fn with(start: Instant, now_ms: u64, origin: Instant, microphone: FakeMicrophone) -> Self {
         let (sink, system_rx) = crossbeam_channel::bounded(DUAL_SYSTEM_QUEUE_CAPACITY);
         let dir = tempfile::tempdir().unwrap();
@@ -590,6 +598,19 @@ fn a_microphone_that_wakes_up_late_is_in_step() {
         call.run(20_000);
         assert_in_step(call, 5);
     }
+}
+
+/// Every time at which a slow first microphone can start, within the 100 ms of a chunk.
+#[test]
+fn a_first_microphone_that_is_slow_joins_in_step() {
+    let mut worst = Vec::new();
+    for late_ms in (4_010..4_110).step_by(10) {
+        let mut call = Call::start_with_a_slow_microphone(late_ms);
+        call.run(25_000);
+        worst.push((late_ms, call.stop(3)));
+    }
+    let in_step = |[apart, off]: [i64; 2]| apart <= 30 && off <= 40;
+    assert!(worst.iter().all(|(_, worst)| in_step(*worst)), "{worst:?}");
 }
 
 /// One hour with devices whose clocks differ, on the Windows path. Each packet of 10 ms

@@ -224,7 +224,7 @@ impl Call {
         let origin = Instant::now();
         let voice = AudioStream::start(None)?;
         let limit = Duration::from_secs(20);
-        first_sample_time(&voice.receiver, limit, || voice.has_error());
+        first_sample_time(|| voice.first_audio(), limit, || voice.has_error());
         println!(
             "The microphone sent its first audio after {} ms.",
             origin.elapsed().as_millis()
