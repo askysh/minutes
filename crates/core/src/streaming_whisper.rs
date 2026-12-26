@@ -61,6 +61,25 @@ const PARTIAL_INTERVAL_SAMPLES: usize = 16000 * 2; // Every 2 seconds
 /// Minimum audio length to attempt transcription (avoid noise-only runs).
 const MIN_TRANSCRIBE_SAMPLES: usize = 16000; // 1 second
 
+/// The most tokens for one pass on `samples` of audio, or 0 for the limit of
+/// the model, about 220.
+///
+/// A pass that loops writes tokens until the limit, so one second of audio
+/// took as long as thirty seconds. Fast Hindi speech needs about 25 tokens
+/// per second. The spare tokens are for scripts that need more, and they keep
+/// a loop long enough to be seen as a loop, so that it can be cut.
+fn token_limit(samples: usize) -> i32 {
+    const SPARE: usize = 64;
+    const PER_SECOND: usize = 25;
+    const MODEL_LIMIT: usize = 220;
+    let limit = SPARE + samples * PER_SECOND / 16000;
+    if limit < MODEL_LIMIT {
+        limit as i32
+    } else {
+        0
+    }
+}
+
 /// Default cap for partial transcription cost. See `StreamingWhisper::new` for
 /// the full reasoning — past this many seconds of accumulated audio, partial
 /// passes are skipped (the utterance still finalizes correctly).
@@ -273,6 +292,7 @@ impl StreamingWhisper {
 
         let window_start = self.transcription_window_start(is_final);
         let transcription_audio = &self.audio_buffer[window_start..];
+        params.set_max_tokens(token_limit(transcription_audio.len()));
         if let Err(e) = state.full(params, transcription_audio) {
             tracing::warn!("streaming whisper failed: {}", e);
             // The desktop app has no tracing subscriber; persist a bounded
@@ -318,7 +338,8 @@ impl StreamingWhisper {
             }
         }
 
-        let text = text.trim().to_string();
+        // A pass that stopped at its token limit can end inside a character.
+        let text = text.trim_end_matches(['\u{FFFD}', ' ']).trim().to_string();
 
         // Skip if empty or identical to last partial (no new info)
         if text.is_empty() {
@@ -377,6 +398,14 @@ fn num_cpus() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_pass_has_a_token_limit_and_a_long_one_does_not() {
+        assert_eq!(token_limit(16000), 89);
+        assert_eq!(token_limit(5 * 16000), 189);
+        assert_eq!(token_limit(7 * 16000), 0);
+        assert_eq!(token_limit(30 * 16000), 0);
+    }
 
     #[test]
     fn accumulation_keeps_all_audio_without_creating_a_recognition_state() {
