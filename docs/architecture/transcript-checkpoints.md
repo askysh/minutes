@@ -212,6 +212,18 @@ between accepted spans.
   is at most one call per chunk, and the retry depends only on the audio of the
   group, as in all three paths. The speech-stretch values are part of the
   strategy id, so spans made with other values are decoded again.
+- Skipped-speech guard: Whisper can write the first words of a window ("Hello,
+  Sam.") and give that line the time to the end of the window. All other speech
+  in the window is then lost, also when the chunk is alone. A part of a call is
+  suspect when it has 6 s of speech or more and fewer words than seconds of
+  speech. A part is one line, or a hole without a line. In a group with more
+  than one chunk, the chunk is decoded alone first. In a chunk alone, the part is
+  decoded once more in two halves, cut at the longest pause near its middle. This
+  try has no retries at higher temperatures, and it leaves out each line that
+  Whisper itself is not sure of, because such a line is often invented. The
+  halves replace the part only when they have enough words for the speech, or one
+  more word for each two seconds of it, and no loop. So the extra work is at most
+  two short calls per suspect part, and it depends only on the audio of the group.
 - Other engines keep one call per chunk: their plan has one chunk per group.
 
 ## Equivalence
