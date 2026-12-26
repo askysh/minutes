@@ -140,6 +140,11 @@ impl MicrophoneClock {
         }
     }
 
+    /// Writes the audio that still waits, because the recording ends here.
+    pub(crate) fn finish(&mut self, now: Instant, mut write: impl FnMut(&[f32], Instant)) {
+        self.end_wait(now, &mut write);
+    }
+
     fn end_wait(&mut self, now: Instant, write: &mut impl FnMut(&[f32], Instant)) {
         let Some(Waiting { least, after, .. }) = self.waiting.take() else {
             return;
@@ -381,6 +386,26 @@ mod tests {
             assert_eq!(microphone.inserted, [], "{step} ms between two packets");
             assert_eq!(microphone.written, 2_900 * 160);
             assert_eq!(microphone.clock.take_lost(), None);
+        }
+    }
+
+    /// The recording can stop at any moment after a stall.
+    #[test]
+    fn a_stop_after_a_stall_keeps_the_late_audio() {
+        for stop_after_ms in [0, 100, 240, 400] {
+            let mut microphone = Microphone::new();
+            let end_ms = 6_900 + stop_after_ms;
+            for at in (10..=end_ms).step_by(10) {
+                let stalled = (5_000..6_900).contains(&at);
+                microphone.packet(if stalled { 6_900 } else { at }, 0.1);
+            }
+            let stop = microphone.start + Duration::from_millis(end_ms);
+            let mut last = 0;
+            microphone
+                .clock
+                .finish(stop, |samples, _| last += samples.len());
+            assert_eq!(microphone.written + last, end_ms as usize * 16);
+            assert_eq!(microphone.inserted, []);
         }
     }
 

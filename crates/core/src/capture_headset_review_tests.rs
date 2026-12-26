@@ -1,14 +1,14 @@
-//! Review of the headset recovery: a whole call on a fake clock.
+//! A whole Windows call on a fake clock.
 //!
-//! Real parts: the loopback engine, the microphone clock, the chunk accumulator, the
-//! mixer slots and the WAV writers. Only the devices and the time are made up. Both
-//! sides hear the same bursts, so a burst must begin at the same sample in both stems.
+//! Real parts: the loopback engine, the way of the microphone's audio, the mixer slots
+//! and the WAV writers. Only the devices and the time are made up. Both sides hear the
+//! same bursts, so a burst must begin at the same sample in both stems.
 
 use super::*;
-use crate::microphone_clock::{chunk_time, MicrophoneClock};
 use crate::resample::BandLimitedResampler;
-use crate::streaming::{ChunkAccumulator, SourceRole};
+use crate::streaming::ClockedInput;
 use crate::wasapi_loopback::{LoopbackEngine, LoopbackEvent, LoopbackPacket, Role, StreamId};
+use std::collections::VecDeque;
 use std::time::Duration;
 
 const PACKET_MS: u64 = 10;
@@ -27,40 +27,43 @@ fn level(at_ms: u64) -> f32 {
 }
 
 struct FakeMicrophone {
-    clock: MicrophoneClock,
-    chunks: ChunkAccumulator,
+    input: ClockedInput,
+    receiver: Receiver<AudioChunk>,
     resampler: BandLimitedResampler,
     rate: u32,
-    queue: Vec<AudioChunk>,
-    /// Audio of this long after the first packet arrives in one burst at the end.
-    stall_ms: u64,
+    /// The audio that arrives in this time comes in one burst after it.
+    stall: std::ops::Range<u64>,
     /// The stalled audio never arrives.
     stall_loses: bool,
-    began_ms: u64,
+    /// Nothing is captured before this time.
+    awake_ms: u64,
     held: Vec<f32>,
 }
 
 impl FakeMicrophone {
-    fn new(rate: u32, now_ms: u64, grid: Option<Instant>) -> Self {
+    fn new(rate: u32, grid: Option<Instant>) -> Self {
+        let (tx, receiver) = crossbeam_channel::bounded(64);
         Self {
-            clock: MicrophoneClock::new(grid),
-            chunks: ChunkAccumulator::new(),
+            input: ClockedInput::new(tx, grid),
+            receiver,
             resampler: BandLimitedResampler::new(rate),
             rate,
-            queue: Vec::new(),
-            stall_ms: 0,
+            stall: 0..0,
             stall_loses: false,
-            began_ms: now_ms,
+            awake_ms: 0,
             held: Vec::new(),
         }
     }
 
-    /// The packet with the audio of the last 10 ms arrives. As in `AudioStream::open`.
+    /// The packet with the audio of the last 10 ms arrives. As in
+    /// `AudioStream::start_on_clock`.
     fn packet(&mut self, now_ms: u64, now: Instant) {
+        if now_ms < self.awake_ms {
+            return;
+        }
         let level = level(now_ms - PACKET_MS);
-        let age = now_ms - self.began_ms;
         let samples = vec![level; self.rate as usize * PACKET_MS as usize / 1_000];
-        if age > PACKET_MS && age <= PACKET_MS + self.stall_ms {
+        if self.stall.contains(&now_ms) {
             if !self.stall_loses {
                 self.held.extend(samples);
             }
@@ -69,25 +72,9 @@ impl FakeMicrophone {
         let mut samples_now = std::mem::take(&mut self.held);
         samples_now.extend(samples);
         let Self {
-            clock,
-            chunks,
-            queue,
-            resampler,
-            ..
+            input, resampler, ..
         } = self;
-        let mut write = |resampled: &[f32]| {
-            clock.push(resampled, now, |samples, origin| {
-                chunks.push(samples, |index, samples: Vec<f32>| {
-                    queue.push(AudioChunk {
-                        rms: 0.0,
-                        samples,
-                        timestamp: chunk_time(origin, index),
-                        index,
-                        source: SourceRole::Default,
-                    });
-                });
-            });
-        };
+        let mut write = |resampled: &[f32]| input.push(resampled, now);
         resampler.process(samples_now.into_iter(), &mut [0.0; 1024], &mut write);
     }
 }
@@ -97,7 +84,6 @@ struct Call {
     now_ms: u64,
     slept_ms: u64,
     origin: Instant,
-    origin_ms: u64,
     slots: DualSourceSlots,
     stats: DualSlotStats,
     writers: Option<DualCaptureWriters>,
@@ -108,6 +94,10 @@ struct Call {
     output_works: bool,
     /// A Bluetooth output sends no packets while nothing plays.
     idle_output: bool,
+    /// The packets of this time arrive so many ms late.
+    late_output: (std::ops::Range<u64>, u64),
+    /// Packets on their way: when they arrive, and when they were captured.
+    in_flight: VecDeque<(u64, u64)>,
     microphone: Option<FakeMicrophone>,
     opening: Option<FakeMicrophone>,
     /// Bursts that both sides can hear: when, and the sleep before them.
@@ -119,13 +109,17 @@ impl Call {
     fn start() -> Self {
         let start = Instant::now();
         // The first chunk of the microphone sets the origin, as in the recorder.
-        let mut microphone = FakeMicrophone::new(48_000, 0, None);
+        let mut microphone = FakeMicrophone::new(48_000, None);
         let mut now_ms = 0;
-        while microphone.queue.is_empty() {
+        while microphone.input.first_sample.is_none() {
             now_ms += PACKET_MS;
             microphone.packet(now_ms, start + Duration::from_millis(now_ms));
         }
-        let origin = microphone.queue[0].timestamp - CHUNK_AGE;
+        let origin = microphone.input.first_sample.unwrap();
+        Self::with(start, now_ms, origin, microphone)
+    }
+
+    fn with(start: Instant, now_ms: u64, origin: Instant, microphone: FakeMicrophone) -> Self {
         let (sink, system_rx) = crossbeam_channel::bounded(DUAL_SYSTEM_QUEUE_CAPACITY);
         let dir = tempfile::tempdir().unwrap();
         let writers = DualCaptureWriters::new(&dir.path().join("call.wav")).unwrap();
@@ -134,7 +128,6 @@ impl Call {
             now_ms,
             slept_ms: 0,
             origin,
-            origin_ms: 0,
             slots: DualSourceSlots {
                 clock_origin: Some(origin),
                 ..Default::default()
@@ -147,6 +140,8 @@ impl Call {
             stream: None,
             output_works: true,
             idle_output: false,
+            late_output: (0..0, 0),
+            in_flight: VecDeque::new(),
             microphone: Some(microphone),
             opening: None,
             bursts: Vec::new(),
@@ -159,13 +154,13 @@ impl Call {
     }
 
     fn lose_microphone(&mut self) {
-        self.drain();
+        self.end_microphone();
         self.microphone = None;
         self.slots.change_microphone(None, None, || false);
     }
 
     fn return_microphone(&mut self, rate: u32) -> &mut FakeMicrophone {
-        self.opening = Some(FakeMicrophone::new(rate, self.now_ms, Some(self.origin)));
+        self.opening = Some(FakeMicrophone::new(rate, Some(self.origin)));
         self.opening.as_mut().unwrap()
     }
 
@@ -185,9 +180,18 @@ impl Call {
         self.heard_since_ms = None;
     }
 
+    /// As `DualSourceSlots::end_microphone`.
+    fn end_microphone(&mut self) {
+        let now = self.at(self.now_ms);
+        if let Some(microphone) = &mut self.microphone {
+            microphone.input.finish(now);
+        }
+        self.drain();
+    }
+
     fn drain(&mut self) {
         if let Some(microphone) = &mut self.microphone {
-            for chunk in microphone.queue.drain(..) {
+            for chunk in microphone.receiver.try_iter() {
                 self.slots.queue_voice(chunk, false);
             }
         }
@@ -216,22 +220,17 @@ impl Call {
             };
             self.engine.handle(event, now);
         }
-        let played = level(now_ms - PACKET_MS);
-        if let Some(stream) = self.stream.filter(|_| played > 0.1 || !self.idle_output) {
-            let packet = LoopbackPacket {
-                captured_at: self.at(now_ms - PACKET_MS),
-                received_at: now,
-                sample_rate: 16_000,
-                samples: vec![played; 160],
-            };
-            self.engine
-                .handle(LoopbackEvent::Packet { stream, packet }, now);
-        }
+        self.play(now_ms - PACKET_MS);
         if now_ms % LOOP_MS == 0 {
             // The recorder asks the call side for this as well.
             self.origin = self.engine.origin();
             // `MicrophoneRecovery::poll` returns a microphone that has sent a chunk.
-            if self.opening.as_ref().is_some_and(|m| !m.queue.is_empty()) {
+            if self
+                .opening
+                .as_ref()
+                .is_some_and(|m| !m.receiver.is_empty())
+            {
+                self.end_microphone();
                 self.microphone = self.opening.take();
                 self.slots
                     .change_microphone(None, Some(self.origin), || false);
@@ -242,12 +241,50 @@ impl Call {
             self.slots
                 .flush_through(safe, writers, &None, &mut self.stats)
                 .unwrap();
+            if self.microphone.is_none() {
+                let written_ms = self.slots.next_slot.unwrap_or_default() * 100;
+                let waits_ms = now_ms - self.slept_ms - written_ms;
+                assert!(waits_ms <= 900, "the call side waited for {waits_ms} ms");
+            }
         }
         self.note_burst();
     }
 
+    /// The output plays the audio of 10 ms, and all packets that are due arrive.
+    fn play(&mut self, captured_ms: u64) {
+        let Some(stream) = self.stream else {
+            return self.in_flight.clear();
+        };
+        if level(captured_ms) > 0.1 || !self.idle_output {
+            let (spell, late_ms) = &self.late_output;
+            let late_ms = if spell.contains(&captured_ms) {
+                *late_ms
+            } else {
+                0
+            };
+            let last = self.in_flight.back().map_or(0, |(arrives, _)| *arrives);
+            let arrives = last.max(self.now_ms + late_ms);
+            self.in_flight.push_back((arrives, captured_ms));
+        }
+        let now = self.at(self.now_ms);
+        while let Some(&(_, captured_ms)) = self.in_flight.front().filter(|p| p.0 <= self.now_ms) {
+            self.in_flight.pop_front();
+            let packet = LoopbackPacket {
+                captured_at: self.at(captured_ms),
+                received_at: now,
+                sample_rate: 16_000,
+                samples: vec![level(captured_ms); 160],
+            };
+            self.engine
+                .handle(LoopbackEvent::Packet { stream, packet }, now);
+        }
+    }
+
     fn note_burst(&mut self) {
-        if self.microphone.is_none() || self.stream.is_none() {
+        let voice = self.microphone.as_ref();
+        let voice = voice.filter(|m| !(m.stall_loses && m.stall.contains(&self.now_ms)));
+        let voice = voice.filter(|m| m.awake_ms <= self.now_ms);
+        if voice.is_none() || self.stream.is_none() {
             self.heard_since_ms = None;
             return;
         }
@@ -267,7 +304,7 @@ impl Call {
     /// Stops, and returns the largest distances in ms: between the two stems, and of
     /// either stem from the clock.
     fn stop(mut self, bursts: usize) -> [i64; 2] {
-        self.drain();
+        self.end_microphone();
         let mut writers = self.writers.take().unwrap();
         let last = self.slots.last_slot();
         self.slots
@@ -281,13 +318,13 @@ impl Call {
         });
         assert_eq!(stems[0].len(), stems[1].len(), "the stems have one length");
         let length = stems[0].len() as i64 / 16;
-        let expected = (self.now_ms - self.slept_ms - self.origin_ms) as i64;
+        let expected = (self.now_ms - self.slept_ms) as i64;
         assert!((expected - length).abs() <= 500, "{length} for {expected}");
 
         assert!(self.bursts.len() >= bursts, "{:?}", self.bursts);
         let mut worst = [0, 0];
         for &(at_ms, slept_ms) in &self.bursts {
-            let expected = (at_ms - slept_ms - self.origin_ms) as usize;
+            let expected = (at_ms - slept_ms) as usize;
             let [voice, system] = [&stems[0], &stems[1]].map(|stem| {
                 let from = (expected - 1_500) * 16;
                 let found = stem[from..]
@@ -297,7 +334,6 @@ impl Call {
                 let found = found.unwrap_or_else(|| panic!("no burst at {expected} ms"));
                 (from + found) as i64 / 16 - expected as i64
             });
-            eprintln!("burst at {expected} ms: voice {voice:+} ms, call {system:+} ms");
             worst[0] = worst[0].max((voice - system).abs());
             worst[1] = worst[1].max(voice.abs()).max(system.abs());
         }
@@ -321,7 +357,6 @@ fn a_microphone_that_returns_after_any_time_is_in_step() {
         (true, 96_000),
         (true, 2_400_000),
     ] {
-        eprintln!("away for {away_ms} ms, idle output: {idle_output}");
         let mut call = Call::start();
         call.idle_output = idle_output;
         call.run(11_330);
@@ -427,7 +462,6 @@ fn a_microphone_that_returns_after_sleep_is_in_step() {
     let mut worst = Vec::new();
     for idle_output in [false, true] {
         for late_ms in [0, 30, 70] {
-            eprintln!("idle output: {idle_output}, {late_ms} ms later");
             let mut call = Call::start();
             call.idle_output = idle_output;
             call.run(11_000);
@@ -449,13 +483,14 @@ fn a_microphone_that_returns_after_sleep_is_in_step() {
 fn a_stall_in_the_first_chunk_does_not_move_the_microphone() {
     let mut worst = Vec::new();
     for (stall_ms, loses) in [(150, false), (300, false), (150, true), (600, true)] {
-        eprintln!("stall {stall_ms} ms, lost: {loses}");
         let mut call = Call::start();
         call.run(7_000);
         call.lose_microphone();
         call.run(3_000);
+        // The first packet arrives, and then nothing.
+        let began_ms = call.now_ms + 2 * PACKET_MS;
         let microphone = call.return_microphone(16_000);
-        microphone.stall_ms = stall_ms;
+        microphone.stall = began_ms..began_ms + stall_ms;
         microphone.stall_loses = loses;
         call.run(20_000);
         worst.push((stall_ms, loses, call.stop(4)[0]));
@@ -463,10 +498,82 @@ fn a_stall_in_the_first_chunk_does_not_move_the_microphone() {
     assert!(worst.iter().all(|(_, _, apart)| *apart <= 40), "{worst:?}");
 }
 
+/// Audio that is only late is written once, and lost audio becomes silence.
+#[test]
+fn a_microphone_that_stalls_during_a_call_stays_in_step() {
+    for (stall_ms, loses) in [(260, false), (420, false), (1_900, false), (1_900, true)] {
+        let mut call = Call::start();
+        for _ in 0..4 {
+            call.run(7_000);
+            let now_ms = call.now_ms;
+            let microphone = call.microphone.as_mut().unwrap();
+            microphone.stall = now_ms..now_ms + stall_ms;
+            microphone.stall_loses = loses;
+        }
+        call.run(12_000);
+        assert_in_step(call, 6);
+    }
+}
+
+/// The audio of the stall arrives, and then the recording stops at once.
+#[test]
+fn a_stop_after_a_stall_keeps_what_was_said() {
+    for stop_after_ms in [10, 100, 200, 300] {
+        let mut call = Call::start();
+        call.run(11_490);
+        // The burst that begins at 12 s is in the audio that comes late.
+        call.microphone.as_mut().unwrap().stall = 11_600..13_500;
+        call.run(13_500 - call.now_ms + stop_after_ms);
+        call.bursts.push((12_000, 0));
+        assert_in_step(call, 3);
+    }
+}
+
+/// The microphone fails just after a stall, and what it still held is kept.
+#[test]
+fn a_microphone_that_fails_after_a_stall_keeps_what_was_said() {
+    let mut call = Call::start();
+    call.run(11_490);
+    call.microphone.as_mut().unwrap().stall = 11_600..13_500;
+    call.run(13_600 - call.now_ms);
+    call.bursts.push((12_000, 0));
+    call.lose_microphone();
+    call.run(2_000);
+    call.return_microphone(48_000);
+    call.run(12_000);
+    assert_in_step(call, 4);
+}
+
+/// A Bluetooth output sends nothing while nobody speaks, and then it is replaced.
+#[test]
+fn an_output_that_pauses_and_changes_stays_in_step() {
+    let mut call = Call::start();
+    call.idle_output = true;
+    call.run(26_000);
+    call.lose_output();
+    call.output_works = true;
+    call.run(15_000);
+    assert_in_step(call, 7);
+}
+
+/// A Bluetooth output that wakes up can be late for a moment. It is on time after that.
+#[test]
+fn an_output_whose_late_spell_ends_stays_in_step() {
+    for late_ms in [205, 230, 250, 270] {
+        let mut call = Call::start();
+        call.run(9_000);
+        call.late_output = (call.now_ms..call.now_ms + 250, late_ms);
+        call.run(30_000);
+        assert_in_step(call, 7);
+    }
+}
+
 /// One hour with devices whose clocks differ, on the Windows path. Each packet of 10 ms
 /// has its own number, so audio that is lost, moved or written twice is seen.
 mod an_hour {
     use super::*;
+    use crate::microphone_clock::{chunk_time, MicrophoneClock};
+    use crate::streaming::{ChunkAccumulator, SourceRole};
 
     const PACKETS: u64 = 360_000;
     const STALLS_MS: [u64; 8] = [100, 240, 260, 300, 380, 420, 600, 1_900];

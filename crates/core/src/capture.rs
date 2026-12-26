@@ -2350,13 +2350,21 @@ impl DualSourceSlots {
     ) {
         if let Some(retired) = retired {
             retired.stop();
-            self.drain(&retired.receiver, &crossbeam_channel::never(), is_mic_muted);
-            self.voice.lost.extend(retired.take_lost());
+            self.end_microphone(retired, is_mic_muted);
         }
         self.end_wait(VOICE);
         self.voice_missing = origin.is_none();
         self.clock_origin = origin;
         self.voice.joins = true;
+    }
+
+    /// Takes all the audio that a microphone still has. After a stall it holds some, until
+    /// the place of that audio is known.
+    fn end_microphone(&mut self, microphone: &AudioStream, is_mic_muted: impl Fn() -> bool) {
+        microphone.finish();
+        let no_more = crossbeam_channel::never();
+        self.drain(&microphone.receiver, &no_more, is_mic_muted);
+        self.voice.lost.extend(microphone.take_lost());
     }
 
     /// The same for the call side, for a call side that is opened again on its own.
@@ -3132,6 +3140,11 @@ fn record_to_wav_dual_source(
         let complete = slots.complete_slot(Instant::now(), false);
         slots.flush_through(complete, &mut writers, &live_tx, &mut slot_stats)?;
         log_lost_audio_of_a_call(&mut slots, &voice_stream, &microphone, &call_recovery);
+    }
+
+    if let Some(voice) = voice_stream.as_ref().filter(|_| on_clock) {
+        // This is the last read.
+        slots.end_microphone(voice, crate::streaming::is_mic_muted);
     }
 
     // Final flush: write any remaining slots (pad with silence for missing sources)
