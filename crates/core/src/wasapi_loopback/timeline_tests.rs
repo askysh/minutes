@@ -352,3 +352,25 @@ fn a_headset_that_wakes_up_with_future_timestamps_loses_nothing() {
     recording.play(ms(at + 414), ms(1_000), 16_000, 0.75);
     recording.assert_level_starts_at(0.75, ms(at + 414));
 }
+
+/// The clocks of the device and of the computer drift apart in a long call. That does
+/// not make a short gap cut the sound after it.
+#[test]
+fn a_gap_after_hours_of_drift_removes_no_sound() {
+    for fast_ppm in [50, 100, 300] {
+        let mut recording = Recording::new();
+        // The device sends more samples than the clock allows, for an hour.
+        let hour_ms = 3_600_000;
+        let count = (hour_ms + hour_ms * fast_ppm / 1_000_000) / 10;
+        let at = |index: u64| Duration::from_nanos(hour_ms * 1_000_000 / count * index);
+        for index in 0..count {
+            recording.packet(at(index), 16_000, 0.25);
+            recording.out.clear();
+        }
+        for index in 0..100_u64 {
+            recording.packet(at(count) + ms(60 + index * 10), 16_000, 0.75);
+        }
+        let kept = recording.out.iter().filter(|s| **s == 0.75);
+        assert_eq!(kept.count(), 16_000, "{fast_ppm} ppm");
+    }
+}

@@ -132,7 +132,10 @@ impl LoopbackTimeline {
             if missing > 0 {
                 self.write_silence(missing, out);
             } else {
-                samples = skip_written(samples, -missing, packet.sample_rate);
+                // Only an overlap is written already. The rest is drift of the clocks,
+                // and a later pause takes it up.
+                let overlap = self.position(self.covered_until) - self.position(captured_at);
+                samples = skip_written(samples, overlap.clamp(0, -missing), packet.sample_rate);
             }
             self.resampler = None;
             // Until a packet lands, the next one must be placed by time as well.
