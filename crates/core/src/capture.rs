@@ -2506,6 +2506,19 @@ fn first_sample_time(
     }
 }
 
+/// Whether the recording must stop. Ctrl+C sets the flag, and `minutes stop` leaves a
+/// file.
+#[cfg(feature = "streaming")]
+fn stop_requested(stop_flag: &AtomicBool) -> bool {
+    if crate::pid::check_and_clear_sentinel() {
+        tracing::info!("stop sentinel detected — stopping dual-source recording");
+        // Set the shared flag so everything watching it (screen capture,
+        // live sidecar, streams) winds down like on Ctrl+C (#423).
+        stop_flag.store(true, Ordering::Relaxed);
+    }
+    stop_flag.load(Ordering::Relaxed)
+}
+
 /// Whole slots between the start of the recording and a microphone that was late.
 #[cfg(feature = "streaming")]
 fn slots_before(origin: Instant, first_chunk: Instant) -> u64 {
@@ -2948,7 +2961,7 @@ fn record_to_wav_dual_source(
         // The voice stem begins with the first sample that the microphone delivers,
         // so the call side begins at that same moment.
         let voice = voice_stream.as_ref().expect("voice stream");
-        let give_up = || stop_flag.load(Ordering::Relaxed) || voice.has_error();
+        let give_up = || stop_requested(&stop_flag) || voice.has_error();
         first_sample_time(|| voice.first_audio(), START_LIMIT, give_up);
         // A microphone that starts after this moment joins the call side.
         let now = Instant::now();
@@ -3015,15 +3028,7 @@ fn record_to_wav_dual_source(
     let mut peak_level: u32 = 0;
 
     loop {
-        if stop_flag.load(Ordering::Relaxed) {
-            break;
-        }
-
-        if crate::pid::check_and_clear_sentinel() {
-            tracing::info!("stop sentinel detected — stopping dual-source recording");
-            // Set the shared flag so everything watching it (screen capture,
-            // live sidecar, streams) winds down like on Ctrl+C (#423).
-            stop_flag.store(true, Ordering::Relaxed);
+        if stop_requested(&stop_flag) {
             break;
         }
 
@@ -5996,6 +6001,31 @@ mod tests {
         let limit = Duration::from_secs(60);
         assert_eq!(first_sample_time(|| None, limit, || true), None);
         assert!(stopping.elapsed() < Duration::from_secs(1));
+    }
+
+    /// `minutes stop` is another process, and a microphone can send nothing for seconds.
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn a_stop_from_another_process_ends_the_wait_for_the_microphone() {
+        use std::time::Duration;
+
+        crate::test_support::with_temp_home(|_| {
+            let stop_flag = AtomicBool::new(false);
+            let limit = Duration::from_secs(20);
+            assert!(!stop_requested(&stop_flag));
+            crate::pid::write_stop_sentinel().unwrap();
+            let started = Instant::now();
+            assert_eq!(
+                first_sample_time(|| None, limit, || stop_requested(&stop_flag)),
+                None
+            );
+            assert!(
+                stop_flag.load(Ordering::Relaxed),
+                "the screen capture reads the flag"
+            );
+            crate::pid::check_and_clear_sentinel();
+            assert!(started.elapsed() < Duration::from_secs(5));
+        });
     }
 
     #[cfg(feature = "streaming")]
