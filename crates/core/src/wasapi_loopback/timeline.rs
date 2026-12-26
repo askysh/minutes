@@ -11,6 +11,7 @@
 //! every platform.
 
 use crate::resample::BandLimitedResampler;
+use crate::streaming::compute_rms;
 use std::time::{Duration, Instant};
 
 const OUTPUT_RATE: i128 = 16_000;
@@ -27,11 +28,29 @@ const SETTLE: Duration = Duration::from_millis(250);
 
 /// Audio older than this can arrive after silence took its place. So it must be
 /// shorter than `SETTLE`.
-const OLDEST_CAPTURE: Duration = Duration::from_millis(200);
+const OLDEST_CAPTURE: Duration = Duration::from_millis(240);
 
 /// A device whose packets are too old for this long is always that late, and its
-/// timestamps are corrected by that delay. A single late burst is not a delay.
+/// timestamps are corrected by that delay. A single late burst is not a delay. The
+/// correction ends when the packets are on time for as long.
 const STEADY_DELAY: Duration = Duration::from_millis(200);
+
+/// Packets younger than this are on time again. It is much less than `OLDEST_CAPTURE`,
+/// so that an output between the two does not switch to and fro.
+const ON_TIME: Duration = Duration::from_millis(150);
+
+/// Sound that stays this quiet for this long is a pause between words. The level is a
+/// share of the usual one, because some drivers apply the volume before loopback.
+const PAUSE: Duration = Duration::from_millis(200);
+const PAUSE_LEVEL: f32 = 1.0 / 16.0;
+
+/// How fast the usual level follows. It falls slowly, so that the noise in a pause of
+/// some seconds does not become the usual level.
+const LOUDER_AFTER: Duration = Duration::from_secs(1);
+const QUIETER_AFTER: Duration = Duration::from_secs(5);
+
+/// Less than this becomes zero in the file.
+const DIGITAL_SILENCE: f32 = 1.0 / 32_768.0;
 
 /// A capture time outside these limits is not believed at all. Windows can flag a
 /// timestamp as wrong, but cpal does not pass the flag on. A Bluetooth headset
@@ -72,8 +91,13 @@ pub(crate) struct LoopbackTimeline {
     realign: bool,
     /// How much later than it says the current stream delivers its audio.
     delay: Duration,
-    /// When the packets began to be too old.
-    late_since: Option<Instant>,
+    /// When the packets began to need another delay.
+    unfit_since: Option<Instant>,
+    /// The usual level of the last seconds, and how long it is quiet already.
+    level: f32,
+    quiet: Duration,
+    /// Leave out the pause until the file is on the clock again.
+    catching_up: bool,
     resampler: Option<(u32, BandLimitedResampler)>,
 }
 
@@ -86,7 +110,10 @@ impl LoopbackTimeline {
             covered_until: origin,
             realign: true,
             delay: Duration::ZERO,
-            late_since: None,
+            unfit_since: None,
+            level: 0.0,
+            quiet: Duration::ZERO,
+            catching_up: false,
             resampler: None,
         }
     }
@@ -108,7 +135,10 @@ impl LoopbackTimeline {
             covered_until: self.origin + length,
             realign: true,
             delay: Duration::ZERO,
-            late_since: None,
+            unfit_since: None,
+            level: 0.0,
+            quiet: Duration::ZERO,
+            catching_up: false,
             resampler: None,
         }
     }
@@ -141,6 +171,14 @@ impl LoopbackTimeline {
             // Until a packet lands, the next one must be placed by time as well.
             self.realign = samples.is_empty();
         }
+        // After a delay that ended, the file is ahead of the clock. Leave out a pause,
+        // never sound.
+        let ahead = self.written - self.position(captured_at);
+        let enough = self.catching_up || ahead >= self.samples_in(REAL_GAP);
+        self.catching_up = self.is_pause(packet) && enough && ahead > 0;
+        if self.catching_up {
+            samples = skip_written(samples, ahead, packet.sample_rate);
+        }
         self.write_audio(samples, packet.sample_rate, out);
         self.covered_until = self.covered_until.max(captured_at + packet.length());
         gap
@@ -166,7 +204,7 @@ impl LoopbackTimeline {
     pub(crate) fn realign(&mut self) {
         self.realign = true;
         self.delay = Duration::ZERO;
-        self.late_since = None;
+        self.unfit_since = None;
     }
 
     /// The capture time of a packet, corrected if the device is always late.
@@ -178,18 +216,44 @@ impl LoopbackTimeline {
             return now.checked_sub(packet.length()).unwrap_or(now);
         }
         let age = age.unwrap_or_default();
-        if age + NEWEST_CAPTURE < self.delay {
-            // The packets are on time again.
-            self.realign();
-        }
-        if age.saturating_sub(self.delay) <= OLDEST_CAPTURE {
-            self.late_since = None;
-        } else if now.saturating_duration_since(*self.late_since.get_or_insert(now)) >= STEADY_DELAY
+        let too_late = age.saturating_sub(self.delay) > OLDEST_CAPTURE;
+        let on_time = age < ON_TIME || age + NEWEST_CAPTURE < self.delay;
+        if !too_late && (!on_time || self.delay.is_zero()) {
+            self.unfit_since = None;
+        } else if now.saturating_duration_since(*self.unfit_since.get_or_insert(now))
+            >= STEADY_DELAY
         {
-            self.realign();
-            self.delay = age.saturating_sub(packet.length());
+            let delay = if age > OLDEST_CAPTURE {
+                age.saturating_sub(packet.length())
+            } else {
+                Duration::ZERO
+            };
+            if delay < self.delay && !self.realign {
+                // The sound goes on without a cut. The next pause takes this up.
+                self.covered_until -= self.delay - delay;
+            } else {
+                self.realign = true;
+            }
+            self.delay = delay;
+            self.unfit_since = None;
         }
         packet.captured_at + self.delay
+    }
+
+    /// Whether nobody speaks. A short soft sound can be a part of a word.
+    fn is_pause(&mut self, packet: &LoopbackPacket) -> bool {
+        let level = compute_rms(&packet.samples);
+        let is_quiet = level < DIGITAL_SILENCE || level < self.level * PAUSE_LEVEL;
+        let falls = level < self.level;
+        let memory = if falls { QUIETER_AFTER } else { LOUDER_AFTER };
+        let share = packet.length().as_secs_f32() / memory.as_secs_f32();
+        self.level += (level - self.level) * share.min(1.0);
+        self.quiet = if is_quiet {
+            self.quiet + packet.length()
+        } else {
+            Duration::ZERO
+        };
+        self.quiet >= PAUSE
     }
 
     fn follow_clock(&mut self, now: Instant) {
@@ -199,6 +263,10 @@ impl LoopbackTimeline {
             self.covered_until += unseen;
         }
         self.last_seen = self.last_seen.max(now);
+    }
+
+    fn samples_in(&self, length: Duration) -> i128 {
+        length.as_nanos() as i128 * OUTPUT_RATE / NANOS_PER_SECOND
     }
 
     fn position(&self, at: Instant) -> i128 {

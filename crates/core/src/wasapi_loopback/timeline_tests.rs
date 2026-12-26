@@ -353,6 +353,102 @@ fn a_headset_that_wakes_up_with_future_timestamps_loses_nothing() {
     recording.assert_level_starts_at(0.75, ms(at + 414));
 }
 
+/// Plays packets of 10 ms that begin one second after the start. `packet` gives the
+/// level and the age of each one.
+fn play_with_age(count: u64, packet: impl Fn(u64) -> (f32, u64)) -> Recording {
+    let mut recording = Recording::new();
+    let mut received_at = recording.origin;
+    for index in 0..count {
+        let (level, age) = packet(index);
+        let captured_at = recording.origin + ms(1_000 + index * 10);
+        received_at = received_at.max(captured_at + ms(age));
+        recording.timeline.advance(received_at, &mut recording.out);
+        let packet = LoopbackPacket {
+            captured_at,
+            received_at,
+            sample_rate: 16_000,
+            samples: vec![level; 160],
+        };
+        recording.timeline.push(&packet, &mut recording.out);
+    }
+    recording
+}
+
+fn samples_of(recording: &Recording, level: f32) -> usize {
+    recording.out.iter().filter(|s| **s == level).count()
+}
+
+/// Some outputs send late packets for a moment after they wake up. While the sound goes
+/// on, there is nothing that may be left out.
+#[test]
+fn a_late_spell_that_ends_cuts_no_sound() {
+    for late in (205..=250).step_by(5) {
+        for packets in [10, 22, 25, 60, 300] {
+            let spell = 100..100 + packets;
+            let recording = play_with_age(1_000, |index| {
+                (0.25, if spell.contains(&index) { late } else { 20 })
+            });
+            let kept = samples_of(&recording, 0.25);
+            assert_eq!(kept, 160_000, "{packets} packets, {late} ms late");
+        }
+    }
+}
+
+/// The delay of a longer spell needs a correction, and its end cuts nothing either.
+#[test]
+fn the_end_of_a_long_delay_cuts_no_sound() {
+    for late in [260, 300, 500, 900] {
+        let recording = play_with_age(1_000, |index| match index {
+            0..=299 => (0.25, late),
+            _ => (0.75, 20),
+        });
+        assert_eq!(samples_of(&recording, 0.75), 112_000, "{late} ms");
+    }
+}
+
+#[test]
+fn an_output_at_the_limit_of_lateness_loses_no_sound() {
+    for (low, high) in [(195, 205), (235, 245), (140, 260)] {
+        let recording = play_with_age(6_000, |index| {
+            (0.25, if index / 30 % 2 == 0 { high } else { low })
+        });
+        let lost = 960_000 - samples_of(&recording, 0.25);
+        // Until the delay is known, a packet can come after silence took its place.
+        assert!(lost <= 3_200, "{low} to {high} ms: {lost} samples");
+    }
+}
+
+/// The delay goes away in the next pause, and all later sound is on time.
+#[test]
+fn a_late_spell_that_ends_leaves_no_delay() {
+    for noise in [0.0, 0.003] {
+        for late in (205..=400).step_by(15) {
+            let recording = play_with_age(1_400, |index| {
+                let level = match index {
+                    400..=499 => noise,
+                    1_300.. => 0.75,
+                    _ => 0.25,
+                };
+                (level, if index < 60 { late } else { 20 })
+            });
+            recording.assert_level_starts_at(0.75, ms(14_000));
+        }
+    }
+}
+
+/// A short soft sound is a part of a word and no pause.
+#[test]
+fn a_soft_sound_between_loud_ones_is_kept_after_a_late_spell() {
+    let recording = play_with_age(1_000, |index| {
+        let soft = index >= 100 && index % 30 < 15;
+        (
+            if soft { 0.004 } else { 0.25 },
+            if index < 60 { 300 } else { 20 },
+        )
+    });
+    assert_eq!(samples_of(&recording, 0.004), 450 * 160);
+}
+
 /// The clocks of the device and of the computer drift apart in a long call. That does
 /// not make a short gap cut the sound after it.
 #[test]
