@@ -68,6 +68,7 @@ struct InPerson {
     input: Option<CaptureInput>,
     recovery: MicrophoneRecovery<OnlyMicrophones>,
     queue: Arc<CaptureWriteQueue>,
+    safety_guard: RecordingSafetyGuard,
     reader: CaptureReader,
     slot: Vec<f32>,
     /// How much of the slot is from a microphone.
@@ -89,6 +90,7 @@ impl InPerson {
             recovery: MicrophoneRecovery::new(source, Instant::now()),
             reader: CaptureReader::new(Arc::clone(&queue)),
             queue,
+            safety_guard: RecordingSafetyGuard::new(&Config::default().recording, Path::new("")),
             slot: Vec::new(),
             heard: 0,
         })
@@ -97,7 +99,13 @@ impl InPerson {
 
 impl Rig for InPerson {
     fn step(&mut self, sides: &mut [Tally; 2]) {
-        follow_microphones(&mut self.recovery, &mut self.input, &self.queue);
+        follow_microphones(
+            &mut self.recovery,
+            &mut self.input,
+            &self.queue,
+            &mut self.safety_guard,
+            Instant::now(),
+        );
         const SLOT_SAMPLES: usize = 1_600;
         loop {
             let mut batch = [0.0; SLOT_SAMPLES];

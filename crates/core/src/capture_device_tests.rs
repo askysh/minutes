@@ -455,8 +455,20 @@ fn assert_true_lines(folder: &Path, side: &str, file: &[Heard]) {
     }
 }
 
+/// The reminder that the recording is silent. After some more time the recording stops by
+/// itself, so sound on any side must prevent it.
+const REMINDER: &str = "No audio detected";
+
 /// Runs `scenario` in a new process, and returns the folder with the recording.
 fn record(scenario: &str) -> tempfile::TempDir {
+    let (folder, text) = run(scenario);
+    assert!(!text.contains(REMINDER), "{text}");
+    folder
+}
+
+/// As `record`, for a scenario in which nothing at all is recorded for a while. Then the
+/// reminder is right. Also returns what the recorder said.
+fn run(scenario: &str) -> (tempfile::TempDir, String) {
     let folder = tempfile::tempdir().unwrap();
     let output = crate::engine_process::command(std::env::current_exe().unwrap())
         .args(["--exact", "--ignored", "--nocapture"])
@@ -472,10 +484,8 @@ fn record(scenario: &str) -> tempfile::TempDir {
         .unwrap();
     let text = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{text}");
-    // This leads to an automatic stop after some time.
-    assert!(!text.contains("No audio detected"), "{text}");
     println!("{text}");
-    folder
+    (folder, text.into_owned())
 }
 
 /// How long the recording really took, in packets. A busy computer needs longer.
@@ -508,7 +518,7 @@ fn a_recording_in_its_own_process() {
 
     let mut config = Config::default();
     config.live_transcript.recording_sidecar = false;
-    // The fake devices are loud, so only a missing one can be silent for so long.
+    // The fake devices are loud, so only missing ones can be silent for so long.
     config.recording.silence_reminder_secs = 1;
     let (kind, story) = scenario.split_once(' ').unwrap();
     let sends_nothing = kind.starts_with("mute");
@@ -639,9 +649,10 @@ fn stems(folder: &Path) -> [Vec<Heard>; 2] {
 /// The headset is the only microphone. The last time it is away until the end.
 #[test]
 fn an_in_person_recording_goes_on_with_no_microphone_at_all() {
-    let folder = record(
+    let (folder, text) = run(
         "in-person 2000 unplug:Headset 3500 plug:Headset 1500 unplug:Headset 200 plug:Headset 1500 unplug:Headset 1500",
     );
+    assert!(text.contains(REMINDER), "{text}");
     let file = heard(&folder.path().join("test.wav"));
     assert_in_place(&file, 5);
     assert_whole(folder.path(), &file);
@@ -667,9 +678,8 @@ fn an_in_person_recording_goes_on_with_no_microphone_at_all() {
 /// The default device goes away, then it comes back but cannot be opened, then it works.
 #[test]
 fn an_in_person_recording_uses_another_microphone_until_the_headset_works() {
-    let folder = record(
-        "in-person plug:Desk 2000 unplug:Headset 1500 refuse:Headset 2500 plug:Headset 4000",
-    );
+    let (folder, _) =
+        run("in-person plug:Desk 2000 unplug:Headset 1500 refuse:Headset 2500 plug:Headset 4000");
     let file = heard(&folder.path().join("test.wav"));
     assert_in_place(&file, 5);
     let parts = parts(&file);
@@ -682,8 +692,8 @@ fn an_in_person_recording_uses_another_microphone_until_the_headset_works() {
 /// Another default device is no reason to leave a pinned one. It only stands in.
 #[test]
 fn a_pinned_microphone_is_used_whenever_it_works() {
-    let folder =
-        record("pinned plug:Desk default:Desk 3000 unplug:Headset 3000 plug-quietly:Headset 3500");
+    let (folder, _) =
+        run("pinned plug:Desk default:Desk 3000 unplug:Headset 3000 plug-quietly:Headset 3500");
     let file = heard(&folder.path().join("test.wav"));
     assert_in_place(&file, 5);
     let parts = parts(&file);
@@ -735,9 +745,10 @@ fn the_microphone_of_a_call_has_no_gap_when_the_call_side_goes_away() {
 #[cfg(feature = "streaming")]
 #[test]
 fn a_call_goes_on_when_both_sides_go_away_at_once() {
-    let folder = record(
+    let (folder, text) = run(
         "call 2000 unplug:Headset unplug:Call 3500 plug:Headset plug:Call 2500 unplug:Headset unplug:Call 1500",
     );
+    assert!(text.contains(REMINDER), "{text}");
     let [voice, call] = stems(folder.path());
     assert_whole(folder.path(), &voice);
     assert_in_place(&voice, 12);
@@ -768,7 +779,7 @@ const STALLS: &str = "1500 unplug:Headset 730 stalls:Headset 1500 unplug:Headset
 
 #[test]
 fn a_stall_in_the_first_audio_does_not_move_the_microphone_in_person() {
-    let folder = record(&format!("in-person {STALLS}"));
+    let (folder, _) = run(&format!("in-person {STALLS}"));
     assert_in_place(&heard(&folder.path().join("test.wav")), 5);
 }
 
@@ -827,7 +838,7 @@ fn a_recording_with_no_audio_at_all_is_an_error() {
 /// The app shows this level. The silence is not the last level that was heard.
 #[test]
 fn the_level_is_zero_while_no_microphone_works() {
-    let folder = record(
+    let (folder, _) = run(
         "in-person 1500 level:some unplug:Headset 1000 level:zero plug:Headset 2500 level:some",
     );
     assert_eq!(lost_parts(folder.path()).len(), 1);
@@ -883,7 +894,8 @@ fn the_last_audio_of_a_side_that_is_replaced_is_kept() {
 /// Nothing else can stand in, so all attempts go to the device that hangs.
 #[test]
 fn a_microphone_that_hangs_does_not_collect_threads_in_person() {
-    let folder = record("in-person 1000 unplug:Headset hangs:Headset 11000");
+    let (folder, text) = run("in-person 1000 unplug:Headset hangs:Headset 11000");
+    assert!(text.contains(REMINDER), "{text}");
     let file = heard(&folder.path().join("test.wav"));
     assert_whole(folder.path(), &file);
 }
@@ -918,13 +930,13 @@ fn assert_desk_stands_in(voice: &[Heard]) {
 
 #[test]
 fn another_microphone_stands_in_for_one_that_opens_and_dies_in_person() {
-    let folder = record("in-person plug:Desk 1500 unplug:Headset dies:Headset 11000");
+    let (folder, _) = run("in-person plug:Desk 1500 unplug:Headset dies:Headset 11000");
     assert_desk_stands_in(&heard(&folder.path().join("test.wav")));
 }
 
 #[test]
 fn another_microphone_stands_in_for_one_that_hangs_in_person() {
-    let folder = record("in-person plug:Desk 1500 unplug:Headset hangs:Headset 11000");
+    let (folder, _) = run("in-person plug:Desk 1500 unplug:Headset hangs:Headset 11000");
     assert_desk_stands_in(&heard(&folder.path().join("test.wav")));
 }
 

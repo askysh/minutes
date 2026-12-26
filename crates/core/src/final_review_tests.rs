@@ -734,6 +734,47 @@ fn a_silent_recording_stops_by_itself() {
     );
 }
 
+/// The user ends the call, switches the headset off, and forgets the recording. No device
+/// opens after that, on either side.
+#[test]
+fn a_recording_with_no_device_stops_by_itself() {
+    struct Nothing<M>(std::marker::PhantomData<fn() -> M>);
+    impl<M: Microphone> MicrophoneSource for Nothing<M> {
+        type Microphone = M;
+        fn preferred(&self) -> Option<cpal::DeviceId> {
+            None
+        }
+        fn side(&self) -> Side {
+            Side::Microphone
+        }
+        fn open(&self, _attempt: u32, _origin: Instant) -> Result<M, CaptureError> {
+            Err(CaptureError::DeviceNotFound)
+        }
+    }
+
+    let start = Instant::now();
+    let mut voice = MicrophoneRecovery::new(Nothing(Default::default()), start);
+    let mut call = MicrophoneRecovery::new(Nothing(Default::default()), start);
+    let mut in_person = MicrophoneRecovery::new(Nothing(Default::default()), start);
+    let mut slots = DualSourceSlots::default();
+    let queue = CaptureWriteQueue::new(CAPTURE_WRITE_QUEUE_SAMPLES);
+    let mut stops = [None; 3];
+    let mut guards = [(); 3].map(|()| silent_guard(None));
+    for second in 0..900 {
+        let now = start + Duration::from_secs(second);
+        for (stop, guard) in stops.iter_mut().zip(&mut guards) {
+            if matches!(guard.check_at(0, false, now), SafetyAction::Stop(..)) {
+                stop.get_or_insert(second);
+            }
+        }
+        let [one, two, three] = &mut guards;
+        keep_microphone(&mut voice, &mut None, &mut slots, one, start, now);
+        keep_call_side(&mut call, &mut None, &mut slots, two, start, now);
+        follow_microphones(&mut in_person, &mut None, &queue, three, now);
+    }
+    assert_eq!(stops, [Some(660); 3]);
+}
+
 /// The four tests below fail on d4648a72.
 const AUDIO_THAT_IS_LATE: &str = "16000 1 16000 1 0 1000 0";
 

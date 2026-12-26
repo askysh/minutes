@@ -1596,12 +1596,17 @@ impl MicrophoneSource for OnlyMicrophones {
 
 /// Records from the microphone that works, and silence while none does. Returns whether
 /// another one is in use now.
-fn follow_microphones(
-    recovery: &mut MicrophoneRecovery<OnlyMicrophones>,
+///
+/// The time of silence goes on while there is none. The user can end the meeting and
+/// switch the headset off, and only the silence stops the recording then.
+fn follow_microphones<S: MicrophoneSource<Microphone = CaptureInput>>(
+    recovery: &mut MicrophoneRecovery<S>,
     input: &mut Option<CaptureInput>,
     queue: &CaptureWriteQueue,
+    safety_guard: &mut RecordingSafetyGuard,
+    now: Instant,
 ) -> bool {
-    let changed = recovery.poll(input, queue.started, Instant::now());
+    let changed = recovery.poll(input, queue.started, now);
     if let Some(retired) = changed {
         if let Some(retired) = &retired {
             retired.gate.close();
@@ -1609,14 +1614,15 @@ fn follow_microphones(
         recovery.close(retired);
         if let Some(input) = input {
             input.gate.open.store(true, Ordering::SeqCst);
+            safety_guard.extend();
             return true;
         }
         // Start the first attempt now, and not in the next round of the loop.
-        recovery.poll(input, queue.started, Instant::now());
+        recovery.poll(input, queue.started, now);
     }
     log_lost_audio(recovery, queue);
     // The first packet of the next microphone is a little older than now.
-    let recent = Instant::now().checked_sub(std::time::Duration::from_millis(200));
+    let recent = now.checked_sub(std::time::Duration::from_millis(200));
     let recent = recent.unwrap_or(queue.started);
     match input {
         None => {
@@ -1634,7 +1640,10 @@ fn follow_microphones(
     false
 }
 
-fn log_lost_audio(recovery: &MicrophoneRecovery<OnlyMicrophones>, queue: &CaptureWriteQueue) {
+fn log_lost_audio<S: MicrophoneSource>(
+    recovery: &MicrophoneRecovery<S>,
+    queue: &CaptureWriteQueue,
+) {
     std::iter::from_fn(|| queue.lost.pop()).for_each(|lost| recovery.log_silence(lost));
 }
 
@@ -2853,6 +2862,46 @@ impl MicrophoneSource for CallSource {
     }
 }
 
+/// Opens the microphone of a call again when it fails, while the call side goes on.
+/// `origin` is the time of the first sample of the call side.
+///
+/// The time of silence goes on while a side is away. The user can end the call and switch
+/// the headset off, and only the silence stops the recording then. Sound on the side that
+/// works still counts, because the guard hears the mix.
+#[cfg(feature = "streaming")]
+fn keep_microphone<S: MicrophoneSource<Microphone = AudioStream>>(
+    recovery: &mut MicrophoneRecovery<S>,
+    voice: &mut Option<AudioStream>,
+    slots: &mut DualSourceSlots,
+    safety_guard: &mut RecordingSafetyGuard,
+    origin: Instant,
+    now: Instant,
+) {
+    if let Some(retired) = recovery.poll(voice, origin, now) {
+        let origin = voice.as_ref().map(|_| origin);
+        slots.change_microphone(retired.as_ref(), origin, crate::streaming::is_mic_muted);
+        recovery.close(retired);
+        safety_guard.extend();
+    }
+}
+
+/// The same for the call side of a Mac call.
+#[cfg(feature = "streaming")]
+fn keep_call_side<S: MicrophoneSource<Microphone = CallSide>>(
+    recovery: &mut MicrophoneRecovery<S>,
+    side: &mut Option<CallSide>,
+    slots: &mut DualSourceSlots,
+    safety_guard: &mut RecordingSafetyGuard,
+    origin: Instant,
+    now: Instant,
+) {
+    if let Some(retired) = recovery.poll(side, origin, now) {
+        slots.change_call_side(retired.as_ref());
+        recovery.close(retired);
+        safety_guard.extend();
+    }
+}
+
 #[cfg(feature = "streaming")]
 fn log_lost_audio_of_a_call(
     slots: &mut DualSourceSlots,
@@ -3063,19 +3112,23 @@ fn record_to_wav_dual_source(
         // and the other one is opened again.
         let origin = call_side.as_ref().and_then(|side| side.stream.origin());
         system_origin = origin.unwrap_or(system_origin);
-        if let Some(retired) = microphone.poll(&mut voice_stream, system_origin, Instant::now()) {
-            let origin = voice_stream.as_ref().map(|_| system_origin);
-            slots.change_microphone(retired.as_ref(), origin, crate::streaming::is_mic_muted);
-            microphone.close(retired);
-            safety_guard.extend();
-        }
+        keep_microphone(
+            &mut microphone,
+            &mut voice_stream,
+            &mut slots,
+            &mut safety_guard,
+            system_origin,
+            Instant::now(),
+        );
         if !on_clock {
-            let changed = call_recovery.poll(&mut call_side, system_origin, Instant::now());
-            if let Some(retired) = changed {
-                slots.change_call_side(retired.as_ref());
-                call_recovery.close(retired);
-                safety_guard.extend();
-            }
+            keep_call_side(
+                &mut call_recovery,
+                &mut call_side,
+                &mut slots,
+                &mut safety_guard,
+                system_origin,
+                Instant::now(),
+            );
         } else if call_side.as_ref().is_some_and(Microphone::has_error) {
             // The capture thread died. Both sides number their chunks from zero, so
             // they start together.
@@ -3101,10 +3154,6 @@ fn record_to_wav_dual_source(
                     break;
                 }
             }
-        }
-        if voice_stream.is_none() || call_side.is_none() {
-            // This silence does not say that the user forgot the recording.
-            safety_guard.extend();
         }
 
         let voice_rx = voice_stream
@@ -3502,8 +3551,9 @@ pub fn record_to_wav_with_lifecycle(
             }
         }
 
-        if follow_microphones(&mut recovery, &mut input, &writer_pump.queue) {
-            safety_guard.extend(); // reset silence timers after reconnect
+        let queue = &writer_pump.queue;
+        let now = Instant::now();
+        if follow_microphones(&mut recovery, &mut input, queue, &mut safety_guard, now) {
             let name = input.as_ref().map(|input| input.name.clone());
             if let Some(name) = name.filter(|name| *name != current_device_name) {
                 let old_name = std::mem::replace(&mut current_device_name, name);
@@ -3515,10 +3565,6 @@ pub fn record_to_wav_with_lifecycle(
                     new_device: current_device_name.clone(),
                 });
             }
-        }
-        if input.is_none() {
-            // This silence does not say that the user forgot the recording.
-            safety_guard.extend();
         }
     }
 
