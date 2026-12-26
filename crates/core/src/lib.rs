@@ -265,6 +265,7 @@ pub mod voice_live;
 mod wasapi_loopback;
 pub mod watch;
 pub mod wiki_lint;
+mod word_match;
 pub mod word_timing;
 pub mod workspace;
 
