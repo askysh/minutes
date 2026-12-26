@@ -734,6 +734,42 @@ fn a_silent_recording_stops_by_itself() {
     );
 }
 
+/// When a silent recording stops that is checked at these seconds.
+fn stops_when_checked(at: impl Iterator<Item = u64>) -> Option<u64> {
+    let mut guard = silent_guard(None);
+    let start = Instant::now();
+    let mut stops = at.filter(|second| {
+        let now = start + Duration::from_secs(*second);
+        matches!(guard.check_at(0, false, now), SafetyAction::Stop(..))
+    });
+    stops.next()
+}
+
+/// The clock of Windows goes on while the computer sleeps. Nobody was silent then.
+#[test]
+fn sleep_is_no_silence() {
+    for asleep_at in [100, 300, 630] {
+        let awake = asleep_at + 7_200;
+        let stops = stops_when_checked((0..asleep_at).chain(awake..20_000));
+        let stops = stops.expect("the recording stops");
+        let expected = 7_200 + 660;
+        assert!(
+            (expected - 10..=expected).contains(&stops),
+            "{asleep_at}: {stops}"
+        );
+    }
+}
+
+/// The time between two checks can be long, also when the computer is only busy.
+#[test]
+fn a_slow_recording_also_stops_by_itself() {
+    assert_eq!(stops_when_checked((0..2_000).step_by(10)), Some(660));
+    for (pause, latest) in [(11, 750), (20, 1_340), (60, 4_020)] {
+        let stops = stops_when_checked((0..9_000).step_by(pause));
+        assert!(stops.is_some_and(|at| at <= latest), "{pause}: {stops:?}");
+    }
+}
+
 /// No device ever opens.
 struct Nothing<M>(std::marker::PhantomData<fn() -> M>);
 

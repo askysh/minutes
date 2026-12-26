@@ -119,6 +119,7 @@ pub struct RecordingSafetyGuard {
     silence_start: Option<Instant>,
     nudge_count: u32,
     grace_start: Option<Instant>,
+    last_silence_check: Instant,
     last_disk_check: Instant,
     last_available_mb: Option<u64>,
     time_cap_warned: bool,
@@ -152,6 +153,7 @@ impl RecordingSafetyGuard {
             silence_start: None,
             nudge_count: 0,
             grace_start: None,
+            last_silence_check: now,
             last_disk_check: now,
             last_available_mb: None,
             time_cap_warned: false,
@@ -300,6 +302,20 @@ impl RecordingSafetyGuard {
         None
     }
 
+    /// The clock of Windows goes on while the computer sleeps, and that is no silence. A
+    /// check comes many times per second, so a long time without one means sleep.
+    ///
+    /// The first seconds still count. So a recording that is only slow also stops.
+    fn leave_out_the_sleep(&mut self, now: Instant) {
+        const ASLEEP: std::time::Duration = std::time::Duration::from_secs(10);
+        let unseen = now.saturating_duration_since(self.last_silence_check);
+        self.last_silence_check = now;
+        let slept = unseen.saturating_sub(ASLEEP);
+        for start in [&mut self.silence_start, &mut self.grace_start] {
+            *start = start.map(|start| start + slept);
+        }
+    }
+
     fn check_silence_at(
         &mut self,
         current_audio_level: u32,
@@ -309,6 +325,7 @@ impl RecordingSafetyGuard {
         if self.silence_reminder_secs == 0 && self.silence_auto_stop_secs == 0 {
             return SafetyAction::None;
         }
+        self.leave_out_the_sleep(now);
 
         if current_audio_level > self.silence_threshold {
             // Audio resumed
