@@ -4,6 +4,7 @@
 
 use crate::diarize::{CaptureSource, DiarizationResult};
 use crate::transcribe::{FilterStats, TranscribeResult};
+use crate::word_match::normalized_words;
 
 #[derive(Debug, Clone)]
 struct SourceLine {
@@ -97,64 +98,6 @@ fn source_lines(source: CaptureSource, result: &TranscribeResult) -> Vec<SourceL
         next += found + 1;
     }
     lines
-}
-
-fn is_cjk_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        // CJK Unified Ideographs + Extension A + Compatibility Ideographs
-        0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xF900..=0xFAFF
-            // CJK Unified Ideographs Extensions B-G
-            | 0x20000..=0x3FFFF
-            // Hiragana, Katakana, Katakana Phonetic Extensions, Halfwidth Katakana
-            | 0x3040..=0x309F
-            | 0x30A0..=0x30FF
-            | 0x31F0..=0x31FF
-            | 0xFF66..=0xFF9F
-            // Hangul Jamo, Compatibility Jamo, Syllables
-            | 0x1100..=0x11FF
-            | 0x3130..=0x318F
-            | 0xAC00..=0xD7AF
-    )
-}
-
-fn normalized_words(text: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    for chunk in text.split_whitespace() {
-        if !chunk.chars().any(is_cjk_char) {
-            let normalized = chunk
-                .trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase();
-            if !normalized.is_empty() {
-                words.push(normalized);
-            }
-            continue;
-        }
-        // CJK transcripts omit spaces between words, so emit one token per
-        // CJK/Kana/Hangul character while keeping contiguous non-CJK runs
-        // (e.g. "Zoom", "Q3") intact (#1496).
-        let mut run = String::new();
-        for c in chunk.chars() {
-            if is_cjk_char(c) {
-                if !run.is_empty() {
-                    words.push(std::mem::take(&mut run));
-                }
-                words.push(c.to_string());
-            } else if c.is_alphanumeric() {
-                for lc in c.to_lowercase() {
-                    run.push(lc);
-                }
-            } else if !run.is_empty() {
-                words.push(std::mem::take(&mut run));
-            }
-        }
-        if !run.is_empty() {
-            words.push(run);
-        }
-    }
-    words
 }
 
 #[derive(Clone, Copy, Default)]
