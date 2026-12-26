@@ -2739,7 +2739,8 @@ impl Quiet {
         // Audio comes ten times per second or more, so this is no jitter. The answer must
         // be there before `BREAK`, or a sound that ends looks like lost audio.
         const SOON: std::time::Duration = std::time::Duration::from_millis(100);
-        const LATER: std::time::Duration = std::time::Duration::from_millis(500);
+        // A sound that begins ends the rest by itself. This is for a tap that is broken.
+        const LATER: std::time::Duration = std::time::Duration::from_secs(2);
         if packets != self.packets {
             self.packets = packets;
             self.since = Instant::now();

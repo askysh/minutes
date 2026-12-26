@@ -29,6 +29,8 @@ struct Windows {
     slow_answers: Arc<AtomicBool>,
     /// How long Windows needs to name the default device.
     slow_default: Duration,
+    /// How many times somebody asked for the default device.
+    questions: u32,
     /// Set to false when the device goes away.
     streams: Vec<(&'static str, Arc<AtomicBool>)>,
 }
@@ -92,7 +94,8 @@ impl MicrophoneSource for FakeSource {
     type Microphone = FakeMicrophone;
 
     fn preferred(&self) -> Option<cpal::DeviceId> {
-        let windows = self.windows();
+        let mut windows = self.windows();
+        windows.questions += 1;
         std::thread::sleep(windows.slow_default);
         (!windows.default.is_empty()).then(|| id(windows.default))
     }
@@ -409,6 +412,16 @@ fn a_dead_driver_does_not_collect_threads() {
     }
     let hanging = recording.windows.windows().hanging;
     assert!(hanging <= 16, "{hanging} threads hang after 10 minutes");
+}
+
+/// Each question is a new thread, and a recording can take hours.
+#[test]
+fn the_system_is_not_asked_for_the_microphone_all_the_time() {
+    let mut recording = Recording::with("Headset");
+    recording.windows.windows().questions = 0;
+    recording.run(60_000);
+    let questions = recording.windows.windows().questions;
+    assert!((20..=31).contains(&questions), "{questions} in a minute");
 }
 
 #[test]

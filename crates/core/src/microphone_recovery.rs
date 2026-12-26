@@ -29,8 +29,13 @@ const RETRY: Duration = Duration::from_millis(250);
 const MOVE_RETRY: Duration = Duration::from_secs(2);
 const SLOWEST_MOVE_RETRY: Duration = Duration::from_secs(16);
 
-/// How often the microphone in use is compared with the one that the system prefers.
-const ROUTE_CHECK: Duration = Duration::from_millis(500);
+/// How often the microphone in use is compared with the one that the system prefers. Each
+/// question needs a thread. The old one still works, so there is no hurry.
+const ROUTE_CHECK: Duration = Duration::from_secs(2);
+
+/// The same for the output of macOS. The tap of the old output can go on with zeros, so
+/// each moment until the change is lost audio.
+const OUTPUT_CHECK: Duration = Duration::from_millis(500);
 
 /// A microphone always sends packets, also while nobody speaks.
 const NO_AUDIO: Duration = Duration::from_secs(2);
@@ -358,9 +363,13 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
 
     fn ask_for_the_preferred_device(&mut self, now: Instant) {
         let source = Arc::clone(&self.source);
+        let pause = match source.side() {
+            Side::Call => OUTPUT_CHECK,
+            Side::Microphone | Side::OnlyMicrophone => ROUTE_CHECK,
+        };
         let answer = self
             .asking
-            .poll(now, Some(ROUTE_CHECK), |_| move || Ok(source.preferred()));
+            .poll(now, Some(pause), |_| move || Ok(source.preferred()));
         let Some(Ok(preferred)) = answer else {
             return;
         };
