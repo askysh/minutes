@@ -24,6 +24,10 @@ pub(crate) enum LoopbackEvent {
         stream: StreamId,
         error: OpenError,
     },
+    /// Comes after `NoOutputDevice`: now there is one.
+    DeviceAppeared {
+        stream: StreamId,
+    },
     Packet {
         stream: StreamId,
         packet: LoopbackPacket,
@@ -141,6 +145,10 @@ impl LoopbackEngine {
                         self.notices.push(Notice::NoOutputDevice);
                     }
                 }
+            }
+            LoopbackEvent::DeviceAppeared { stream } => {
+                let recovery = &mut self.lane(stream).recovery;
+                recovery.device_appeared(stream.generation, now);
             }
             LoopbackEvent::StreamFailed { stream, reason } => {
                 let lane = self.lane(stream);

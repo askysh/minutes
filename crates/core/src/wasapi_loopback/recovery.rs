@@ -36,7 +36,10 @@ const FIRST_HANGS: Duration = Duration::from_secs(2);
 /// headset needs a moment to settle, and another output may play nothing. The attempts
 /// take about two seconds, and so does one that hangs.
 pub(crate) const PATIENCE: u32 = 4;
-const DEVICE_CHECK: Duration = Duration::from_millis(500);
+
+/// The opener that found no device waits for one, and says when it comes. This is only
+/// for an opener that hangs.
+const DEVICE_CHECK: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OpenError {
@@ -142,6 +145,13 @@ impl Recovery {
             self.retry_later(now);
         }
         true
+    }
+
+    /// There was no device for this attempt, and now there is one.
+    pub(crate) fn device_appeared(&mut self, generation: u64, now: Instant) {
+        if generation == self.generation && matches!(self.phase, Phase::WithoutDevice { .. }) {
+            self.phase = Phase::Waiting { until: now };
+        }
     }
 
     /// Returns false for a stale error, or a second one from the same stream.

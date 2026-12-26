@@ -25,6 +25,9 @@ const PUMP_TICK: Duration = Duration::from_millis(20);
 /// says nothing to a stream when another device becomes the default.
 const ROUTE_CHECK: Duration = Duration::from_millis(250);
 
+/// How often an opener looks for a device while there is none.
+const DEVICE_CHECK: Duration = Duration::from_millis(500);
+
 const DEVICE_QUESTION: Duration = Duration::from_secs(1);
 
 /// Opens one loopback stream. The tests use a source with no audio hardware.
@@ -42,7 +45,8 @@ pub(crate) trait LoopbackSource: Send + 'static {
         events: Sender<LoopbackEvent>,
     ) -> Result<(Self::Stream, String), OpenError>;
 
-    /// A name for the output to follow, which is another one after a change.
+    /// A name for the output to follow, which is another one after a change. `None`
+    /// while there is no such output.
     fn followed(&mut self) -> Option<String> {
         None
     }
@@ -359,10 +363,19 @@ impl Opener {
                     capture
                 }
                 Err(error) => {
-                    if error != OpenError::NoOutputDevice {
+                    let without_device = error == OpenError::NoOutputDevice;
+                    if !without_device {
                         tracing::debug!(?stream, failures, ?error, "no loopback stream");
                     }
                     let _ = events.send(LoopbackEvent::OpenFailed { stream, error });
+                    while without_device
+                        && closing.recv_timeout(DEVICE_CHECK) == Err(RecvTimeoutError::Timeout)
+                    {
+                        if source.followed().is_some() {
+                            let _ = events.send(LoopbackEvent::DeviceAppeared { stream });
+                            return;
+                        }
+                    }
                     return;
                 }
             };

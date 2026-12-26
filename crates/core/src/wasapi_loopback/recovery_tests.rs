@@ -140,7 +140,21 @@ fn a_missing_output_device_is_waited_for_and_never_counts_as_lost() {
             assert!(matches!(recovery.phase(), Phase::WithoutDevice { .. }));
         }
     }
-    assert!(opens >= 100, "looks for a device regularly, {opens}");
+    // The opener watches for a device. This is for one that hangs.
+    assert!((50..=61).contains(&opens), "{opens}");
+}
+
+#[test]
+fn a_device_that_appears_is_opened_at_once() {
+    let (mut recovery, start) = running();
+    recovery.stream_failed(1, start);
+    assert_eq!(recovery.poll(start), Some(Step::Open(2)));
+    recovery.open_failed(2, &OpenError::NoOutputDevice, start);
+    let now = after(start, 700);
+    recovery.device_appeared(1, now);
+    assert_eq!(recovery.poll(now), None, "news from an old attempt");
+    recovery.device_appeared(2, now);
+    assert_eq!(recovery.poll(now), Some(Step::Open(3)));
 }
 
 #[test]

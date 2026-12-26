@@ -1,6 +1,7 @@
 use super::*;
 use crate::streaming::AudioChunk;
 use crossbeam_channel::{bounded, unbounded, Receiver};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -27,6 +28,9 @@ struct FakeSource {
     opened: Sender<(StreamId, Sender<LoopbackEvent>)>,
     closed: Sender<StreamId>,
     bad_thread: Arc<OnceLock<ThreadId>>,
+    attempts: Arc<AtomicUsize>,
+    /// Another device is there now.
+    appeared: Arc<AtomicBool>,
 }
 
 /// Reports its name when it is dropped.
@@ -52,6 +56,7 @@ impl LoopbackSource for FakeSource {
     ) -> Result<(FakeStream, String), OpenError> {
         let index = (stream.generation as usize - 1).min(self.answers.len() - 1);
         let here = std::thread::current().id();
+        self.attempts.fetch_add(1, Ordering::Relaxed);
         let answer = self.answers[index].clone();
         match answer {
             Answer::Slow(_, time) => std::thread::sleep(time),
@@ -79,6 +84,11 @@ impl LoopbackSource for FakeSource {
         }
     }
 
+    fn followed(&mut self) -> Option<String> {
+        let appeared = self.appeared.load(Ordering::Relaxed);
+        appeared.then(|| "New device".into())
+    }
+
     fn is_current(&mut self, _stream: &mut FakeStream) -> bool {
         true
     }
@@ -91,6 +101,9 @@ struct Fixture {
     opened: Receiver<(StreamId, Sender<LoopbackEvent>)>,
     closed: Receiver<StreamId>,
     notices: Arc<Mutex<Vec<Notice>>>,
+    /// To open a device of either role.
+    attempts: Arc<AtomicUsize>,
+    appeared: Arc<AtomicBool>,
 }
 
 fn start(answers: Vec<Answer>, missing: MissingDevice) -> Fixture {
@@ -108,6 +121,9 @@ fn start_both(
     let notices = Arc::new(Mutex::new(Vec::new()));
     let heard = Arc::clone(&notices);
     let bad_thread = Arc::default();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let appeared = Arc::new(AtomicBool::new(false));
+    let (count, there) = (Arc::clone(&attempts), Arc::clone(&appeared));
     let source = move |role| FakeSource {
         answers: match role {
             Role::Default => answers.clone(),
@@ -116,6 +132,8 @@ fn start_both(
         opened: opened_tx.clone(),
         closed: closed_tx.clone(),
         bad_thread: Arc::clone(&bad_thread),
+        attempts: Arc::clone(&count),
+        appeared: Arc::clone(&there),
     };
     let origin = Instant::now();
     let capture = LoopbackCapture::start(source, sink, origin, missing, move |notice| {
@@ -128,6 +146,8 @@ fn start_both(
         opened,
         closed,
         notices,
+        attempts,
+        appeared,
     }
 }
 
@@ -324,6 +344,23 @@ fn a_restart_during_a_recording_never_waits_and_never_ends_it() {
         wait_until("silence", || fixture.chunks.len() >= 5);
         assert!(!capture.is_lost());
     }
+}
+
+/// Most computers have no device of their own for calls, in the whole recording.
+#[test]
+fn a_device_that_is_not_there_is_not_opened_again_and_again() {
+    let answers = vec![Answer::Device("Speakers")];
+    let communications = vec![Answer::NoDevice, Answer::Device("Headset")];
+    let fixture = start_both(answers, communications, MissingDevice::Refuse);
+    let capture = fixture.capture.unwrap();
+    std::thread::sleep(Duration::from_millis(1_800));
+    assert_eq!(fixture.attempts.load(Ordering::Relaxed), 2, "one per role");
+    fixture.appeared.store(true, Ordering::Relaxed);
+    let appeared = Instant::now();
+    wait_until("the new device", || {
+        capture.device().as_deref() == Some("Speakers + Headset")
+    });
+    assert!(appeared.elapsed() < Duration::from_secs(1));
 }
 
 /// The limit on threads must not end the attempts. This test needs about 40 seconds.
