@@ -294,6 +294,11 @@ pub struct TranscriptionConfig {
     /// Set false to retain every source line, including echo duplicates.
     pub cross_source_echo_suppression: bool,
     pub language: Option<String>,
+    /// Keep the language that Whisper detects in the first clear decode group
+    /// of a meeting for all groups after it. Only used when `language` is not
+    /// set. Default: true. Set false for calls that change language: each
+    /// group then gets its own language.
+    pub lock_detected_language: bool,
     /// Silero VAD model name (resolved under model_path, e.g. "silero-v6.2.0" -> ggml-silero-v6.2.0.bin).
     /// Set to empty string to disable VAD (falls back to energy-based silence stripping).
     pub vad_model: String,
@@ -1894,6 +1899,7 @@ impl Default for TranscriptionConfig {
             min_words: 3,
             cross_source_echo_suppression: true,
             language: None,
+            lock_detected_language: true,
             vad_model: "silero-v6.2.0".into(),
             vad_engine: "whisper-silero".into(),
             noise_reduction: true,

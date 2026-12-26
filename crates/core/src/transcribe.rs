@@ -1411,9 +1411,13 @@ const MEETING_LANG_LOCK_MIN_WORDS: usize = 10;
 
 #[cfg_attr(not(any(feature = "whisper", test)), allow(dead_code))]
 fn detected_meeting_language_to_lock(
+    config: &Config,
     audio_samples: usize,
     result: &TranscribeResult,
 ) -> Option<String> {
+    if config.transcription.language.is_some() || !config.transcription.lock_detected_language {
+        return None;
+    }
     if audio_samples < MEETING_LANG_LOCK_MIN_SAMPLES
         || result.stats.final_words < MEETING_LANG_LOCK_MIN_WORDS
     {
@@ -1500,11 +1504,10 @@ impl WhisperCall<'_> {
             self.front_end,
         ) {
             Ok(result) => {
-                if self.config.transcription.language.is_none()
-                    && self.detected_language.is_none()
-                    && !is_retry
-                {
-                    if let Some(lang) = detected_meeting_language_to_lock(audio.len(), &result) {
+                if self.detected_language.is_none() && !is_retry {
+                    if let Some(lang) =
+                        detected_meeting_language_to_lock(self.config, audio.len(), &result)
+                    {
                         tracing::info!(
                             language = %lang,
                             words = result.stats.final_words,
@@ -8055,6 +8058,7 @@ Hello there.
 
     #[test]
     fn detected_meeting_language_locks_only_on_clean_sufficient_group() {
+        let config = Config::default();
         let make_result = |words: usize, text: &str, lang: Option<&str>| TranscribeResult {
             text: text.to_string(),
             stats: FilterStats {
@@ -8071,6 +8075,7 @@ Hello there.
         // Too short (< 8s) -> do not lock
         assert_eq!(
             detected_meeting_language_to_lock(
+                &config,
                 MEETING_LANG_LOCK_MIN_SAMPLES - 1,
                 &make_result(14, clean_text, Some("en"))
             ),
@@ -8079,6 +8084,7 @@ Hello there.
         // Too few words (< 10) -> do not lock
         assert_eq!(
             detected_meeting_language_to_lock(
+                &config,
                 MEETING_LANG_LOCK_MIN_SAMPLES,
                 &make_result(9, clean_text, Some("en"))
             ),
@@ -8089,6 +8095,7 @@ Hello there.
             "[0:00] mae yn ymwneud mae yn ymwneud mae yn ymwneud mae yn ymwneud mae yn ymwneud mae yn ymwneud";
         assert_eq!(
             detected_meeting_language_to_lock(
+                &config,
                 MEETING_LANG_LOCK_MIN_SAMPLES,
                 &make_result(18, looping, Some("cy"))
             ),
@@ -8097,10 +8104,27 @@ Hello there.
         // Clean group meeting both thresholds -> locks detected language
         assert_eq!(
             detected_meeting_language_to_lock(
+                &config,
                 MEETING_LANG_LOCK_MIN_SAMPLES,
                 &make_result(14, clean_text, Some("en"))
             ),
             Some("en".to_string())
         );
+
+        // A call that changes language, and a language that the user chose.
+        let mut free = Config::default();
+        free.transcription.lock_detected_language = false;
+        let mut chosen = Config::default();
+        chosen.transcription.language = Some("hi".into());
+        for config in [free, chosen] {
+            assert_eq!(
+                detected_meeting_language_to_lock(
+                    &config,
+                    MEETING_LANG_LOCK_MIN_SAMPLES,
+                    &make_result(14, clean_text, Some("en"))
+                ),
+                None
+            );
+        }
     }
 }
