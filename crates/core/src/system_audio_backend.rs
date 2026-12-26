@@ -81,6 +81,13 @@ pub fn parse_macos_version(version: &str) -> Option<MacOsVersion> {
 
 #[cfg(all(target_os = "macos", feature = "streaming"))]
 fn current_macos_version() -> Option<MacOsVersion> {
+    // A lost tap is opened again up to four times per second.
+    static VERSION: std::sync::OnceLock<Option<MacOsVersion>> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(read_macos_version)
+}
+
+#[cfg(all(target_os = "macos", feature = "streaming"))]
+fn read_macos_version() -> Option<MacOsVersion> {
     let output = crate::engine_process::command("sw_vers")
         .arg("-productVersion")
         .output()
@@ -261,8 +268,14 @@ pub trait SystemAudioBackend {
 pub(crate) trait SystemAudioStreamHandle: Send {
     fn has_error(&self) -> bool;
     fn route(&self) -> RouteDescription;
+    /// The packets that arrived until now, if the backend counts them.
+    #[cfg(feature = "streaming")]
+    fn packets(&self) -> Option<u64> {
+        None
+    }
     /// The time of the first sample, for a source that is placed by the clock. It
     /// moves when the computer slept.
+    #[cfg(feature = "streaming")]
     fn origin(&self) -> Option<std::time::Instant> {
         None
     }
@@ -287,8 +300,13 @@ impl StreamHandle {
         self.inner.route()
     }
 
-    /// The time of the first sample, if the backend places its audio by the clock.
-    pub fn origin(&self) -> Option<std::time::Instant> {
+    #[cfg(feature = "streaming")]
+    pub(crate) fn packets(&self) -> Option<u64> {
+        self.inner.packets()
+    }
+
+    #[cfg(feature = "streaming")]
+    pub(crate) fn origin(&self) -> Option<std::time::Instant> {
         self.inner.origin()
     }
 }
@@ -503,7 +521,19 @@ impl SystemAudioBackend for CoreAudioTapSystemAudioBackend {
     }
 
     fn start(&mut self, sink: AudioSink) -> Result<StreamHandle, CaptureError> {
-        let handle = core_audio_tap_start_stream(sink)?;
+        let handle = core_audio_tap_start_stream(sink, true)?;
+        self.current_route = handle.route();
+        Ok(StreamHandle::new(handle))
+    }
+
+    /// This tap joins a recording that runs, so it must not wait until something plays.
+    #[cfg(feature = "streaming")]
+    fn start_at(
+        &mut self,
+        sink: AudioSink,
+        _origin: std::time::Instant,
+    ) -> Result<StreamHandle, CaptureError> {
+        let handle = core_audio_tap_start_stream(sink, false)?;
         self.current_route = handle.route();
         Ok(StreamHandle::new(handle))
     }
@@ -533,6 +563,12 @@ impl SystemAudioStreamHandle for CpalSystemAudioStreamHandle {
 
     fn route(&self) -> RouteDescription {
         self.route.clone()
+    }
+
+    fn packets(&self) -> Option<u64> {
+        Some(crate::microphone_recovery::Microphone::packets(
+            &self.stream,
+        ))
     }
 }
 
@@ -827,6 +863,7 @@ struct CoreAudioTapSystemAudioStreamHandle {
     _tap: cidre::core_audio::TapGuard,
     _ctx: Box<CoreAudioTapCallbackContext>,
     err_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
     route: RouteDescription,
 }
 
@@ -839,12 +876,34 @@ impl SystemAudioStreamHandle for CoreAudioTapSystemAudioStreamHandle {
     fn route(&self) -> RouteDescription {
         self.route.clone()
     }
+
+    fn packets(&self) -> Option<u64> {
+        Some(self.packets.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Whether a process sends audio to an output now. A tap has nothing to deliver while
+/// none does, and that is no fault.
+#[cfg(all(target_os = "macos", feature = "streaming"))]
+pub(crate) fn something_plays() -> bool {
+    let Ok(processes) = cidre::core_audio::System::processes() else {
+        return true;
+    };
+    processes
+        .iter()
+        .any(|process| process.is_running_output().unwrap_or(false))
+}
+
+#[cfg(all(not(target_os = "macos"), feature = "streaming"))]
+pub(crate) fn something_plays() -> bool {
+    true
 }
 
 #[cfg(all(target_os = "macos", feature = "streaming"))]
 struct CoreAudioTapCallbackContext {
     sink: AudioSink,
     err_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
     format: std::sync::Arc<std::sync::atomic::AtomicU64>,
     clock: TapSampleClock,
     accumulator: crate::streaming::ChunkAccumulator,
@@ -860,6 +919,7 @@ impl CoreAudioTapCallbackContext {
         Self {
             sink,
             err_flag,
+            packets: std::sync::Arc::default(),
             format,
             clock: TapSampleClock::default(),
             accumulator: crate::streaming::ChunkAccumulator::new(),
@@ -867,6 +927,8 @@ impl CoreAudioTapCallbackContext {
     }
 
     fn ingest(&mut self, input_data: &cidre::cat::AudioBufList<1>) {
+        self.packets
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // One coherent atomic snapshot; no HAL property calls or locks on the
         // audio callback. Zero means a newly unsupported/unreadable format.
         let format = self.format.load(std::sync::atomic::Ordering::Acquire);
@@ -1008,6 +1070,7 @@ extern "C" fn core_audio_tap_io_proc(
 #[cfg(all(target_os = "macos", feature = "streaming"))]
 fn core_audio_tap_start_stream(
     sink: AudioSink,
+    wait_for_audio: bool,
 ) -> Result<CoreAudioTapSystemAudioStreamHandle, CaptureError> {
     use cidre::{cf, core_audio as ca, ns};
 
@@ -1061,7 +1124,11 @@ fn core_audio_tap_start_stream(
         &[
             cf::Boolean::value_true().as_type_ref(),
             cf::Boolean::value_false(),
-            cf::Boolean::value_true(),
+            if wait_for_audio {
+                cf::Boolean::value_true()
+            } else {
+                cf::Boolean::value_false()
+            },
             cf::str!(c"Minutes Process Tap"),
             &cf::Uuid::new().to_cf_string(),
             &cf::ArrayOf::from_slice(&[sub_tap.as_ref()]),
@@ -1109,6 +1176,7 @@ fn core_audio_tap_start_stream(
         std::sync::Arc::clone(&err_flag),
         format,
     ));
+    let packets = std::sync::Arc::clone(&ctx.packets);
     let proc_id = aggregate_device
         .create_io_proc_id(core_audio_tap_io_proc, Some(ctx.as_mut()))
         .map_err(|error| core_audio_error("create process tap IOProc", error))?;
@@ -1121,6 +1189,7 @@ fn core_audio_tap_start_stream(
         _tap: tap,
         _ctx: ctx,
         err_flag,
+        packets,
         route: RouteDescription {
             capture_backend: CORE_AUDIO_TAP_CAPTURE_BACKEND.into(),
             device_name: Some(format!("{CORE_AUDIO_TAP_ROUTE_NAME} ({output_name})")),
@@ -1131,7 +1200,7 @@ fn core_audio_tap_start_stream(
 #[cfg(all(target_os = "macos", feature = "streaming"))]
 fn core_audio_tap_probe(secs: u32) -> Result<ProbeResult, CaptureError> {
     let (tx, rx) = crossbeam_channel::bounded(64);
-    let handle = core_audio_tap_start_stream(tx)?;
+    let handle = core_audio_tap_start_stream(tx, true)?;
     let route = handle.route();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs as u64);
     let mut frames_captured = 0usize;
@@ -1259,6 +1328,7 @@ fn core_audio_tap_probe(_secs: u32) -> Result<ProbeResult, CaptureError> {
 #[cfg(all(target_os = "macos", not(feature = "streaming")))]
 fn core_audio_tap_start_stream(
     _sink: AudioSink,
+    _wait_for_audio: bool,
 ) -> Result<UnsupportedSystemAudioStreamHandle, CaptureError> {
     Err(capture_config_error(
         "Core Audio Process Tap backend requires the streaming feature",
