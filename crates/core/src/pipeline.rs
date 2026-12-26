@@ -7740,7 +7740,10 @@ fn title_from_context(context: &str) -> Option<String> {
 }
 
 fn title_from_transcript(transcript: &str) -> Option<String> {
-    let first_line = transcript.lines().find_map(clean_transcript_line)?;
+    let first_line = transcript
+        .lines()
+        .filter_map(clean_transcript_line)
+        .find(|line| !is_bracketed_only(line))?;
     let conversationally_stripped = strip_conversational_prefixes(&first_line);
     let stripped = strip_lead_in_phrase(&conversationally_stripped);
     let candidate = normalize_space(&stripped);
@@ -7796,6 +7799,27 @@ pub(crate) fn clean_transcript_line(line: &str) -> Option<String> {
     } else {
         Some(cleaned)
     }
+}
+
+/// Whether a transcript line has no words outside `()` or `[]`, as in
+/// "(phone ringing)" or "- [music]". Such a line describes a sound. It says
+/// nothing about the meeting, so it gives no title and no project.
+fn is_bracketed_only(line: &str) -> bool {
+    let mut closing = None;
+    let mut bracketed = false;
+    for c in line.chars() {
+        match closing {
+            Some(end) if c == end => closing = None,
+            Some(_) => {}
+            None if c == '(' || c == '[' => {
+                closing = Some(if c == '(' { ')' } else { ']' });
+                bracketed = true;
+            }
+            None if c.is_alphanumeric() => return false,
+            None => {}
+        }
+    }
+    bracketed && closing.is_none()
 }
 
 fn strip_lead_in_phrase(line: &str) -> String {
@@ -9837,7 +9861,7 @@ fn add_project_entity(
     alias_source: Option<&str>,
 ) {
     let normalized = normalize_entity_topic(raw);
-    if normalized.is_empty() {
+    if normalized.is_empty() || is_bracketed_only(raw) {
         return;
     }
 
@@ -11025,6 +11049,45 @@ exit 1
         let transcript = "[0:00]";
         let title = generate_title(transcript, None);
         assert_eq!(title, "Untitled Recording");
+    }
+
+    #[test]
+    fn a_noise_marker_is_not_a_title_or_a_project() {
+        // The next real line gives the title.
+        for marker in [
+            "(phone ringing)",
+            "[music]",
+            "- (door closes)",
+            ">> [BLANK_AUDIO]",
+            ">> - (laughs) (music).",
+        ] {
+            let transcript = format!(
+                "[MICROPHONE 0:00] {marker}\n[SYSTEM 0:04] Let's talk about the garden budget\n"
+            );
+            assert_eq!(generate_title(&transcript, None), "The Garden Budget");
+        }
+        // Only noise: the normal untitled name, and no project.
+        let title = generate_title(
+            "[MICROPHONE 0:00] (phone ringing)\n[0:09] - [music]\n",
+            None,
+        );
+        assert_eq!(title, "Untitled Recording");
+        let tags = ["(phone ringing)".to_string(), "- [music]".to_string()];
+        let entities = build_entity_links(&title, None, &[], &[], &[], &[], &tags, None);
+        assert!(entities.projects.is_empty(), "{:?}", entities.projects);
+        // Words in brackets inside a line, and a normal opener, stay.
+        assert_eq!(
+            generate_title("[0:00] Launch plan (part two) for spring", None),
+            generate_title("Launch plan (part two) for spring", None)
+        );
+        assert_eq!(
+            generate_title("[0:00] (part two) launch plan (draft)", None),
+            generate_title("(part two) launch plan (draft)", None)
+        );
+        assert_ne!(
+            generate_title("[0:00] (part two) launch plan (draft)", None),
+            "Untitled Recording"
+        );
     }
 
     #[test]
