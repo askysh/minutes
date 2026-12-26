@@ -3,7 +3,9 @@
 use crate::config::Config;
 use crate::decode_groups::DecodePlan;
 use crate::stem_tail::StemTail;
-use crate::transcript_checkpoint::{self, CheckpointSource, CheckpointSpan, TranscriptCheckpoint};
+use crate::transcript_checkpoint::{
+    self, CheckpointSource, CheckpointSpan, PlannedSpan, SpanPlanner, TranscriptCheckpoint,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
@@ -12,10 +14,11 @@ use std::time::{Duration, Instant};
 const RATE: usize = 16_000;
 const SPAN: usize = 120 * RATE;
 const POLL: Duration = Duration::from_millis(100);
-// The final pass's chunker measures 100 ms windows from the start of the
-// stem. Spans end only at a cut of the decode plan: after a decode group,
-// where the chunker resets. A span that starts there gets the same chunks and
-// groups as the whole-stem pass, so whisper gets the same audio.
+// Spans end only at a cut of the decode plan of the final pass, so whisper gets
+// the same audio. With Silero, the cuts come from `SpanPlanner`. With energy,
+// the final pass's chunker measures 100 ms windows from the start of the stem,
+// and a cut is after a decode group, where the chunker resets. A span that
+// starts there gets the same chunks and groups as the whole-stem pass.
 const WINDOW: usize = crate::transcribe::VAD_WINDOW_SAMPLES;
 const SEARCH_BEFORE_TARGET: usize = 15 * RATE;
 // Two sources share one decoder, so a total RTF above 0.5 cannot keep up.
@@ -76,12 +79,12 @@ impl CaptureCheckpoint {
         let title = title.map(str::to_owned);
         let context = context.map(str::to_owned);
         let config = config.clone();
-        let group_target = crate::transcribe::meeting_group_target(&config);
+        let cutter = Cutter::for_config(&config);
         let mut decoder = None;
         Self::spawn(
             anchor,
             SPAN,
-            group_target,
+            cutter,
             move |work| {
                 let decoder = decoder.get_or_insert_with(|| {
                     let hints = transcript_checkpoint::decode_hints_for_queued_meeting_at(
@@ -103,7 +106,7 @@ impl CaptureCheckpoint {
     fn spawn<F>(
         anchor: &Path,
         span_samples: usize,
-        group_target: usize,
+        cutter: Cutter,
         decode: F,
         exclusive: bool,
     ) -> Option<Self>
@@ -161,7 +164,7 @@ impl CaptureCheckpoint {
                 feed(
                     paths,
                     span_samples,
-                    group_target,
+                    cutter,
                     send,
                     feeder_stop,
                     feeder_counts,
@@ -324,12 +327,80 @@ struct Source {
     start: u64,
     peak: f32,
     checked_len: usize,
+    /// Only for a final pass that plans with Silero.
+    planner: Option<SpanPlanner>,
+    /// The spans that the planner gave and that are still in `pending`.
+    planned: Vec<PlannedSpan>,
+}
+
+impl Source {
+    /// The length of the next piece to take from `pending`, and whether it has
+    /// speech to decode.
+    fn next_cut(&mut self, span: usize, cutter: &Cutter) -> Option<(usize, bool)> {
+        let Cutter::Energy(group_target) = *cutter else {
+            let (length, has_speech) = next_piece(&self.planned, span)?;
+            let end = self.start + length as u64;
+            self.planned.retain(|piece| piece.range.end > end);
+            return Some((length, has_speech));
+        };
+        // The pause search reads up to 1.5 spans. Repeat it once a second at
+        // most, not on every poll.
+        if self.pending.len() < span || self.pending.len() < self.checked_len + RATE {
+            return None;
+        }
+        self.checked_len = self.pending.len();
+        let cut = span_cut(&self.pending, span, group_target)?;
+        self.checked_len = 0;
+        Some((cut, true))
+    }
+}
+
+/// How the final pass will plan, so the spans get the same cuts.
+enum Cutter {
+    /// With Silero. The settings are for the planner of each source.
+    Silero(Box<Config>),
+    /// With energy and this group target.
+    Energy(usize),
+}
+
+impl Cutter {
+    fn for_config(config: &Config) -> Self {
+        #[cfg(feature = "whisper")]
+        if crate::transcribe::meeting_silero_path(config).is_some() {
+            return Self::Silero(Box::new(config.clone()));
+        }
+        Self::Energy(crate::transcribe::meeting_group_target(config))
+    }
+
+    fn planner(&self) -> Option<SpanPlanner> {
+        match self {
+            Self::Silero(config) => Some(SpanPlanner::new(config)),
+            Self::Energy(_) => None,
+        }
+    }
+}
+
+/// The end of the next piece in `planned`, and whether anybody speaks in it.
+/// Spans are joined until the piece is near `span` long. Long silence
+/// after a cut is a piece of its own, so it is not decoded.
+fn next_piece(planned: &[PlannedSpan], span: usize) -> Option<(usize, bool)> {
+    let start = planned.first()?.range.start;
+    let length = |piece: &PlannedSpan| (piece.range.end - start) as usize;
+    if !planned[0].has_speech {
+        return Some((length(&planned[0]), false));
+    }
+    planned
+        .iter()
+        .filter(|piece| piece.has_speech)
+        .map(length)
+        .find(|&length| length >= span.saturating_sub(SEARCH_BEFORE_TARGET))
+        .map(|length| (length, true))
 }
 
 fn feed(
     paths: [PathBuf; 2],
     span: usize,
-    group_target: usize,
+    cutter: Cutter,
     send: mpsc::SyncSender<Work>,
     stop: Arc<AtomicBool>,
     counts: Arc<Counts>,
@@ -345,6 +416,8 @@ fn feed(
             start: 0,
             peak: 0.0,
             checked_len: 0,
+            planner: cutter.planner(),
+            planned: Vec::new(),
         })
         .collect::<Vec<_>>();
     while !stop.load(Ordering::Acquire) {
@@ -367,22 +440,21 @@ fn feed(
                 }
             };
             source.peak = samples.iter().map(|s| s.abs()).fold(source.peak, f32::max);
+            if let Some(planner) = source.planner.as_mut() {
+                source.planned.extend(planner.push(&samples));
+            }
             source.pending.extend(samples);
             loop {
-                // The pause search reads up to 1.5 spans. Repeat it once a
-                // second at most, not on every poll.
-                if source.pending.len() < span || source.pending.len() < source.checked_len + RATE {
-                    break;
-                }
-                source.checked_len = source.pending.len();
-                let Some(cut) = span_cut(&source.pending, span, group_target) else {
+                let Some((cut, has_speech)) = source.next_cut(span, &cutter) else {
                     break;
                 };
-                source.checked_len = 0;
                 let rest = source.pending.split_off(cut);
                 let samples = std::mem::replace(&mut source.pending, rest);
                 let start = source.start;
                 source.start += cut as u64;
+                if !has_speech {
+                    continue;
+                }
                 // The final WAV decoder normalizes a quiet file using its
                 // whole-file peak. Until a >=0.1 peak is observed, its eventual
                 // gain is unknown, so do not offer potentially different PCM.
@@ -413,7 +485,8 @@ fn feed(
     }
 }
 
-/// Where to end the open span, or None to wait for more audio. `pending`
+/// Where to end the open span when the final pass plans with energy, or None to
+/// wait for more audio. `pending`
 /// must start where the final pass's chunker is in its reset state, on its
 /// 100 ms grid: at the stem start, or at an earlier cut from this function.
 ///
@@ -597,7 +670,7 @@ mod tests {
             let worker = CaptureCheckpoint::spawn(
                 &anchor,
                 4 * RATE,
-                GROUP,
+                Cutter::Energy(GROUP),
                 move |work| {
                     entered.send(()).unwrap();
                     blocked.recv().unwrap();
@@ -653,7 +726,7 @@ mod tests {
             let worker = CaptureCheckpoint::spawn(
                 &anchor,
                 3 * RATE,
-                GROUP,
+                Cutter::Energy(GROUP),
                 |_| panic!("injected optional decoder panic"),
                 false,
             )
@@ -734,6 +807,26 @@ mod tests {
         samples[112 * RATE..112 * RATE + RATE / 10].fill(0.0);
         let cut = quiet_cut(&samples);
         assert_eq!(cut, 112 * RATE + RATE / 20);
+    }
+
+    #[test]
+    fn silero_spans_are_joined_to_the_span_length_and_silence_is_skipped() {
+        let second = RATE as u64;
+        let piece = |start: u64, end: u64, has_speech| PlannedSpan {
+            range: start * second..end * second,
+            has_speech,
+        };
+        let spoken = [
+            piece(100, 130, true),
+            piece(130, 190, false),
+            piece(190, 204, true),
+            piece(204, 230, true),
+            piece(230, 260, true),
+        ];
+        assert_eq!(next_piece(&[], SPAN), None);
+        assert_eq!(next_piece(&spoken[..3], SPAN), None, "104 s");
+        assert_eq!(next_piece(&spoken, SPAN), Some((130 * RATE, true)));
+        assert_eq!(next_piece(&spoken[1..], SPAN), Some((60 * RATE, false)));
     }
 
     fn speech_with_pauses(seconds: usize, pauses: &[(f32, f32)]) -> Vec<f32> {

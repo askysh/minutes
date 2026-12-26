@@ -30,6 +30,7 @@ use crate::audio_enhance::AudioPurpose;
 use crate::config::Config;
 use crate::decode_groups::{DecodeGroup, DecodePlan};
 use crate::error::TranscribeError;
+pub use crate::silero_plan::PlannedSpan;
 use crate::transcribe::{self, DecodeHints, TranscribeResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -262,10 +263,9 @@ pub fn decode_hints_for_queued_meeting_at(
 /// Transcribe one span of a source during the recording.
 ///
 /// `samples` are the source's canonical 16 kHz mono samples starting at
-/// `start_sample` (a 16-bit WAV sample `s` is `s as f32 / 32768.0`). Start and
-/// end a span only at a cut of the source's decode plan
-/// ([`DecodePlan::cuts`] of [`DecodePlan::for_growing_source`]). The final
-/// pass rejects a span whose groups differ from its own. `hints` are the job's
+/// `start_sample` (a 16-bit WAV sample `s` is `s as f32 / 32768.0`). Take the
+/// spans from [`SpanPlanner`]. The final pass rejects a span whose groups
+/// differ from its own. `hints` are the job's
 /// decode hints, normally from [`decode_hints_for_queued_meeting`].
 pub fn transcribe_span(
     samples: &[f32],
@@ -275,6 +275,118 @@ pub fn transcribe_span(
     hints: &DecodeHints,
 ) -> Result<CheckpointSpan, TranscribeError> {
     SpanTranscriber::new(config, hints).transcribe_span(samples, start_sample, source)
+}
+
+/// Says where a host can cut a source that is still recording, so that the
+/// final pass accepts each span. It plans like the final pass, with Silero or
+/// with energy, and it gives a span as soon as no later audio can change it.
+///
+/// Use one planner for each source, and give it all samples of the source in
+/// order. A host can join spans that follow each other and transcribe them
+/// as one. Audio after the last span is left to the final pass.
+pub struct SpanPlanner {
+    plan: GrowingSource,
+}
+
+enum GrowingSource {
+    #[cfg(feature = "whisper")]
+    Silero(crate::silero_plan::GrowingPlan<transcribe::Silero>),
+    Energy(GrowingEnergyPlan),
+    /// The detector failed. The final pass transcribes the rest.
+    Stopped,
+}
+
+impl SpanPlanner {
+    pub fn new(config: &Config) -> Self {
+        let target = transcribe::meeting_group_target(config);
+        #[cfg(feature = "whisper")]
+        if let Some(path) = transcribe::meeting_silero_path(config) {
+            match transcribe::Silero::load(&path) {
+                Ok(silero) => {
+                    let plan = crate::silero_plan::GrowingPlan::new(silero, target);
+                    return Self {
+                        plan: GrowingSource::Silero(plan),
+                    };
+                }
+                Err(error) => tracing::warn!(vad_model = %path.display(), error = %error,
+                    "Silero VAD did not load; planning spans with energy"),
+            }
+        }
+        Self {
+            plan: GrowingSource::Energy(GrowingEnergyPlan::new(target)),
+        }
+    }
+
+    /// Adds the next canonical 16 kHz mono samples of the source. Returns the
+    /// spans that are known now. They follow each other from the source start.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<PlannedSpan> {
+        let spans = match &mut self.plan {
+            #[cfg(feature = "whisper")]
+            GrowingSource::Silero(plan) => plan.push(samples),
+            GrowingSource::Energy(plan) => Ok(plan.push(samples)),
+            GrowingSource::Stopped => Ok(Vec::new()),
+        };
+        spans.unwrap_or_else(|error| {
+            tracing::warn!(error = %error,
+                "cannot plan more spans; the rest is transcribed after Stop");
+            self.plan = GrowingSource::Stopped;
+            Vec::new()
+        })
+    }
+}
+
+/// Audio without speech is given back after this time.
+const SILENT_SPAN: usize = 60 * SAMPLE_RATE as usize;
+
+/// Spans of a source whose final pass plans with energy.
+struct GrowingEnergyPlan {
+    target: usize,
+    /// The audio after the last span.
+    audio: Vec<f32>,
+    start: usize,
+    looked_at: usize,
+}
+
+impl GrowingEnergyPlan {
+    fn new(target: usize) -> Self {
+        Self {
+            target,
+            audio: Vec::new(),
+            start: 0,
+            looked_at: 0,
+        }
+    }
+
+    fn push(&mut self, samples: &[f32]) -> Vec<PlannedSpan> {
+        self.audio.extend_from_slice(samples);
+        let end = self.start + self.audio.len();
+        if end < self.looked_at + SAMPLE_RATE as usize {
+            return Vec::new();
+        }
+        self.looked_at = end;
+        let plan = DecodePlan::for_growing_source(&self.audio, self.target);
+        let has_speech = !plan.groups().is_empty();
+        let silent_cut = SILENT_SPAN - SILENT_SPAN % transcribe::VAD_WINDOW_SAMPLES;
+        let cuts = if has_speech {
+            plan.cuts()
+        } else if self.audio.len() >= silent_cut + SAMPLE_RATE as usize {
+            std::slice::from_ref(&silent_cut)
+        } else {
+            &[]
+        };
+        let mut from = 0;
+        let mut spans = Vec::new();
+        for &to in cuts.iter().filter(|&&to| to > 0) {
+            spans.push(PlannedSpan {
+                range: (self.start + from) as u64..(self.start + to) as u64,
+                has_speech,
+            });
+            from = to;
+        }
+        self.audio.drain(..from);
+        self.start += from;
+        spans
+    }
 }
 
 /// A meeting-scoped decoder with frozen settings and hints. A single Whisper
@@ -421,7 +533,6 @@ pub(crate) fn transcribe_meeting_with_spans(
         transcribe::meeting_group_target(config),
         plan,
         vad_source,
-        Some(config),
     );
     let accepted = pass.accept(spans);
     let covered_secs = accepted
@@ -479,7 +590,6 @@ struct SourcePass<'a> {
     /// The whole-source plan, made once (Silero or energy, matching `transcribe_meeting_samples`).
     plan: DecodePlan,
     vad_source: &'static str,
-    config: Option<&'a Config>,
 }
 
 impl<'a> SourcePass<'a> {
@@ -497,7 +607,6 @@ impl<'a> SourcePass<'a> {
             group_target,
             DecodePlan::for_source(samples, group_target),
             "energy",
-            None,
         )
     }
 
@@ -508,7 +617,6 @@ impl<'a> SourcePass<'a> {
         group_target: usize,
         plan: DecodePlan,
         vad_source: &'static str,
-        config: Option<&'a Config>,
     ) -> Self {
         Self {
             plan,
@@ -517,7 +625,6 @@ impl<'a> SourcePass<'a> {
             settings,
             group_target,
             vad_source,
-            config,
         }
     }
 
@@ -530,7 +637,6 @@ impl<'a> SourcePass<'a> {
             &self.plan,
             self.group_target,
             self.vad_source,
-            self.config,
         )
     }
 
@@ -703,7 +809,7 @@ fn accepted_spans<'a>(
     plan: &DecodePlan,
     group_target: usize,
 ) -> Vec<&'a CheckpointSpan> {
-    accepted_spans_with_planner(samples, spans, settings, plan, group_target, "energy", None)
+    accepted_spans_with_planner(samples, spans, settings, plan, group_target, "energy")
 }
 
 fn accepted_spans_with_planner<'a>(
@@ -713,7 +819,6 @@ fn accepted_spans_with_planner<'a>(
     plan: &DecodePlan,
     group_target: usize,
     vad_source: &str,
-    config: Option<&Config>,
 ) -> Vec<&'a CheckpointSpan> {
     let mut sorted = spans.to_vec();
     sorted.sort_by_key(|s| (s.start_sample, s.end_sample));
@@ -721,13 +826,8 @@ fn accepted_spans_with_planner<'a>(
     let mut covered_until = 0u64;
     for span in sorted {
         let span_matches = |span_slice: &[f32], start: usize| -> bool {
-            if vad_source == "silero" {
-                if let Some(cfg) = config {
-                    let (span_plan, span_vad) =
-                        transcribe::plan_meeting_decode_chunks(span_slice, cfg);
-                    return span_vad == "silero"
-                        && plan.matches_span_plan(start, start + span_slice.len(), &span_plan);
-                }
+            if vad_source == transcribe::SILERO_PLAN {
+                return plan.has_span(start, start + span_slice.len());
             }
             plan.matches_span(span_slice, start, group_target)
         };
@@ -1033,7 +1133,7 @@ mod tests {
         assert_ne!(grouped, other_target);
         assert_ne!(
             settings_fingerprint_with_vad(&config, &hints, "energy"),
-            settings_fingerprint_with_vad(&config, &hints, "silero"),
+            settings_fingerprint_with_vad(&config, &hints, transcribe::SILERO_PLAN),
             "energy and Silero meeting planners must never reuse each other's spans"
         );
         // Spans saved before the strategy was part of the fingerprint.
@@ -1078,6 +1178,94 @@ mod tests {
             crate::pipeline::private_audio_processing_available(),
         );
         (!bypass).then_some(config)
+    }
+
+    /// Speech with short and long pauses, a 100 s monologue and a Stop inside
+    /// a sentence.
+    fn call_with_a_monologue() -> Vec<f32> {
+        let mut samples = Vec::new();
+        for turn in 0..60 {
+            let speech = if turn == 30 {
+                100 * RATE
+            } else {
+                (3 + turn % 9) * RATE
+            };
+            let pause = [RATE / 4, RATE, 3 * RATE, RATE / 2, 20 * RATE][turn % 5];
+            samples.extend((0..speech).map(|n| 0.2 * (n as f32 * 0.31).sin()));
+            samples.extend(std::iter::repeat_n(0.0, pause));
+        }
+        samples.truncate(samples.len() - 22 * RATE);
+        samples
+    }
+
+    fn span_of(samples: &[f32], range: std::ops::Range<u64>) -> CheckpointSpan {
+        CheckpointSpan {
+            source: CheckpointSource::Voice,
+            start_sample: range.start,
+            end_sample: range.end,
+            settings: "settings".into(),
+            pcm_sha256: pcm_digest(&samples[range.start as usize..range.end as usize]),
+            lines: Vec::new(),
+            segments: Vec::new(),
+            sherpa_fell_back_to_whisper: false,
+        }
+    }
+
+    #[test]
+    fn the_final_pass_accepts_each_silero_span_and_no_other() {
+        use crate::silero_plan::{plan_complete, tests::fake_silero, GrowingPlan};
+        let samples = call_with_a_monologue();
+        let mut growing = GrowingPlan::new(fake_silero, GROUP);
+        let mut planned = Vec::new();
+        for part in samples.chunks(RATE / 10) {
+            planned.extend(growing.push(part).unwrap());
+        }
+        let spans: Vec<_> = planned
+            .iter()
+            .filter(|span| span.has_speech)
+            .map(|span| span_of(&samples, span.range.clone()))
+            .collect();
+        assert!(spans.len() > 8, "{}", spans.len());
+        let plan = plan_complete(&mut fake_silero, &samples, GROUP).unwrap();
+        let accept = |spans: &[&CheckpointSpan]| {
+            let source = transcribe::SILERO_PLAN;
+            accepted_spans_with_planner(&samples, spans, "settings", &plan, GROUP, source).len()
+        };
+        assert_eq!(accept(&spans.iter().collect::<Vec<_>>()), spans.len());
+        // Only the last seconds are left for the time after Stop.
+        let covered = spans.last().unwrap().end_sample as usize;
+        assert!(samples.len() - covered < 60 * RATE);
+        // Spans that follow each other can be joined.
+        let joined = span_of(&samples, spans[1].start_sample..spans[4].end_sample);
+        assert_eq!(accept(&[&joined]), 1);
+        let shifted = span_of(&samples, spans[1].start_sample + 1..spans[4].end_sample);
+        assert_eq!(accept(&[&shifted]), 0);
+    }
+
+    #[test]
+    fn the_final_pass_accepts_each_energy_span() {
+        let mut config = Config::default();
+        config.transcription.vad_model = String::new();
+        let samples = call_with_a_monologue();
+        let mut planner = SpanPlanner::new(&config);
+        let mut spans = Vec::new();
+        for part in samples.chunks(RATE / 10) {
+            for span in planner.push(part) {
+                spans.push(span_of(&samples, span.range));
+            }
+        }
+        assert!(spans.len() > 8, "{}", spans.len());
+        let target = transcribe::meeting_group_target(&config);
+        let plan = DecodePlan::for_source(&samples, target);
+        let offered: Vec<_> = spans.iter().collect();
+        assert_eq!(
+            accepted_spans(&samples, &offered, "settings", &plan, target).len(),
+            spans.len()
+        );
+        let mut silence = SpanPlanner::new(&config);
+        let spans = silence.push(&vec![0.0; 70 * RATE]);
+        assert_eq!(spans.len(), 1);
+        assert!(!spans[0].has_speech);
     }
 
     #[test]

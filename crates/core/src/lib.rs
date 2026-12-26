@@ -285,6 +285,7 @@ pub mod vad;
 // session in `silero_vad` (when the `vad-ort` feature is on) feeds
 // real probabilities into the same FSM.
 #[cfg(feature = "streaming")]
+mod silero_plan;
 pub mod silero_smoothing;
 
 // Streaming Silero VAD via ort (ONNX Runtime). Only compiled when

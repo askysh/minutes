@@ -2134,41 +2134,84 @@ type WhisperSegData = (
 #[cfg(feature = "whisper")]
 const SILERO_LOW_THRESHOLD: f32 = 0.25;
 
+/// Silero with whisper.cpp's default VAD parameters.
+#[cfg(feature = "whisper")]
+pub(crate) struct Silero {
+    context: whisper_rs::WhisperVadContext,
+    /// Another speech threshold than the default (0.5).
+    threshold: Option<f32>,
+}
+
+#[cfg(feature = "whisper")]
+impl Silero {
+    pub(crate) fn load(vad_path: &Path) -> Result<Self, String> {
+        let path = vad_path
+            .to_str()
+            .ok_or_else(|| "VAD model path is not UTF-8".to_string())?;
+        let mut params = whisper_rs::WhisperVadContextParams::default();
+        // Silero computes 32 ms at a time. With the default of 4 threads, the threads
+        // mostly wait for each other: one thread was 5 times faster on Windows.
+        params.set_n_threads(1);
+        let context = whisper_rs::WhisperVadContext::new(path, params)
+            .map_err(|error| format!("load VAD model: {error}"))?;
+        Ok(Self {
+            context,
+            threshold: None,
+        })
+    }
+
+    /// The speech stretches of `samples` in centiseconds. Each call starts from a
+    /// fresh state.
+    fn stretches(&mut self, samples: &[f32]) -> Result<Vec<(i64, i64)>, String> {
+        let mut params = whisper_rs::WhisperVadParams::default();
+        if let Some(threshold) = self.threshold {
+            params.set_threshold(threshold);
+        }
+        let speech = self
+            .context
+            .segments_from_samples(params, samples)
+            .map_err(|error| format!("detect speech: {error}"))?;
+        Ok(speech
+            .map(|segment| (segment.start as i64, segment.end as i64))
+            .collect())
+    }
+}
+
+#[cfg(feature = "whisper")]
+impl crate::silero_plan::SpeechDetector for Silero {
+    fn speech(&mut self, samples: &[f32]) -> Result<Vec<(usize, usize)>, String> {
+        let to_sample = |cs: i64| (cs.max(0) as usize * 160).min(samples.len());
+        let stretches = self.stretches(samples)?;
+        Ok(stretches
+            .into_iter()
+            .map(|(start, end)| (to_sample(start), to_sample(end)))
+            .filter(|(start, end)| end > start)
+            .collect())
+    }
+}
+
 /// Run Silero over `samples` with whisper.cpp's default VAD parameters, and
 /// again at [`SILERO_LOW_THRESHOLD`] if that hears nothing. Returns Silero's
 /// speech stretches in centiseconds (`Ok(vec![])` when neither threshold hears
 /// speech; `Err` when the VAD could not run).
 #[cfg(feature = "whisper")]
 fn silero_speech_ranges(vad_path: &Path, samples: &[f32]) -> Result<Vec<(i64, i64)>, String> {
-    let path = vad_path
-        .to_str()
-        .ok_or_else(|| "VAD model path is not UTF-8".to_string())?;
-    let mut vad =
-        whisper_rs::WhisperVadContext::new(path, whisper_rs::WhisperVadContextParams::default())
-            .map_err(|error| format!("load VAD model: {error}"))?;
-    let mut ranges: Vec<(i64, i64)> = Vec::new();
-    for threshold in [None, Some(SILERO_LOW_THRESHOLD)] {
-        let mut params = whisper_rs::WhisperVadParams::default();
-        if let Some(threshold) = threshold {
-            params.set_threshold(threshold);
-        }
-        let speech = vad
-            .segments_from_samples(params, samples)
-            .map_err(|error| format!("detect speech: {error}"))?;
-        ranges = speech
-            .map(|segment| (segment.start as i64, segment.end as i64))
-            .collect();
-        if !ranges.is_empty() {
-            if threshold.is_some() {
-                tracing::info!(
-                    stretches = ranges.len(),
-                    "Silero heard speech only at its low threshold"
-                );
-            }
-            break;
-        }
+    let mut silero = Silero::load(vad_path)?;
+    let ranges = silero.stretches(samples)?;
+    if !ranges.is_empty() {
+        return Ok(ranges);
+    }
+    silero.threshold = Some(SILERO_LOW_THRESHOLD);
+    let ranges = silero.stretches(samples)?;
+    if !ranges.is_empty() {
+        log_low_threshold(ranges.len());
     }
     Ok(ranges)
+}
+
+#[cfg(feature = "whisper")]
+fn log_low_threshold(stretches: usize) {
+    tracing::info!(stretches, "Silero heard speech only at its low threshold");
 }
 
 /// Run Silero over `samples` with whisper.cpp's default VAD parameters, and
@@ -2185,122 +2228,38 @@ fn silero_speech_gate(
     Ok(crate::speech_gate::gate(samples, &ranges))
 }
 
-/// Audio kept on each side of a Silero meeting stretch so soft onsets and
-/// trailing consonants are not clipped (matches `speech_gate::RUN_PAD_SAMPLES`).
-const SILERO_MEETING_PAD_SAMPLES: usize = 16_000 / 5;
-
-/// Soft ceiling for merging adjacent Silero stretches across short pauses
-/// (< [`VAD_CLOSE_PAUSE_SAMPLES`]). Keeping merged chunks within Whisper's
-/// 30 s mel window lets natural Silero pauses become decode-group boundaries
-/// instead of hard-splitting mid-utterance at 45 s.
-const SILERO_MEETING_MERGE_MAX_SAMPLES: usize = crate::decode_groups::WHISPER_GROUP_TARGET_SAMPLES;
-
-/// Convert Silero centisecond speech stretches into non-overlapping, bounded
-/// meeting chunks (`[start, end)` in 16 kHz samples) for [`crate::decode_groups::DecodePlan`].
-///
-/// Compared with [`detect_meeting_vad_chunks`] (4x RMS energy threshold),
-/// Silero preserves quiet speakers while keeping Whisper's decode-group
-/// rotation so long meetings avoid multi-minute KV-cache repetition spirals.
-#[cfg_attr(not(any(feature = "whisper", test)), allow(dead_code))]
-pub(crate) fn pack_silero_ranges_into_meeting_chunks(
-    ranges_cs: &[(i64, i64)],
-    total_samples: usize,
-) -> Vec<(usize, usize)> {
-    if total_samples == 0 || ranges_cs.is_empty() {
-        return Vec::new();
-    }
-
-    let to_sample = |cs: i64| -> usize {
-        if cs <= 0 {
-            0
-        } else {
-            (cs as u128)
-                .saturating_mul(16_000)
-                .checked_div(100)
-                .unwrap_or(0)
-                .min(total_samples as u128) as usize
-        }
-    };
-
-    let mut raw: Vec<(usize, usize)> = ranges_cs
-        .iter()
-        .map(|&(start_cs, end_cs)| (to_sample(start_cs), to_sample(end_cs)))
-        .filter(|&(start, end)| end > start)
-        .collect();
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    raw.sort_unstable();
-
-    let mut disjoint: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
-    for (start, end) in raw {
-        match disjoint.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => disjoint.push((start, end)),
-        }
-    }
-
-    let mut grouped: Vec<(usize, usize)> = Vec::with_capacity(disjoint.len());
-    let mut cur_start = disjoint[0].0.saturating_sub(SILERO_MEETING_PAD_SAMPLES);
-    let mut cur_raw_end = disjoint[0].1;
-
-    for &(next_raw_start, next_raw_end) in &disjoint[1..] {
-        let gap = next_raw_start.saturating_sub(cur_raw_end);
-        let merged_pad_end = (next_raw_end + SILERO_MEETING_PAD_SAMPLES).min(total_samples);
-        if gap < VAD_CLOSE_PAUSE_SAMPLES
-            && merged_pad_end.saturating_sub(cur_start) <= SILERO_MEETING_MERGE_MAX_SAMPLES
-        {
-            cur_raw_end = next_raw_end;
-            continue;
-        }
-
-        let cur_pad_end = (cur_raw_end + SILERO_MEETING_PAD_SAMPLES).min(total_samples);
-        let next_pad_start = next_raw_start.saturating_sub(SILERO_MEETING_PAD_SAMPLES);
-        let (closed_end, next_start) = if cur_pad_end > next_pad_start {
-            let mid = cur_raw_end + gap / 2;
-            (mid, mid)
-        } else {
-            (cur_pad_end, next_pad_start)
-        };
-        if closed_end > cur_start {
-            grouped.push((cur_start, closed_end));
-        }
-        cur_start = next_start;
-        cur_raw_end = next_raw_end;
-    }
-
-    let final_end = (cur_raw_end + SILERO_MEETING_PAD_SAMPLES).min(total_samples);
-    if final_end > cur_start {
-        grouped.push((cur_start, final_end));
-    }
-
-    let mut chunks = Vec::with_capacity(grouped.len());
-    for (start, end) in grouped {
-        let mut pos = start;
-        while end.saturating_sub(pos) > VAD_MAX_CHUNK_SAMPLES {
-            let split_end = pos + VAD_MAX_CHUNK_SAMPLES;
-            chunks.push((pos, split_end));
-            pos = split_end;
-        }
-        if end > pos {
-            chunks.push((pos, end));
-        }
-    }
-
-    chunks
-}
-
+/// The plan of complete meeting audio from Silero speech, or from the low
+/// threshold when the default one hears nothing in all of it.
 #[cfg(feature = "whisper")]
-fn detect_silero_meeting_chunks(
+fn plan_with_silero(
     vad_path: &Path,
     samples: &[f32],
-) -> Result<Vec<(usize, usize)>, String> {
-    let ranges = silero_speech_ranges(vad_path, samples)?;
-    Ok(pack_silero_ranges_into_meeting_chunks(
-        &ranges,
-        samples.len(),
-    ))
+    target: usize,
+) -> Result<crate::decode_groups::DecodePlan, String> {
+    let mut silero = Silero::load(vad_path)?;
+    let plan = crate::silero_plan::plan_complete(&mut silero, samples, target)?;
+    if !plan.groups().is_empty() {
+        return Ok(plan);
+    }
+    silero.threshold = Some(SILERO_LOW_THRESHOLD);
+    let plan = crate::silero_plan::plan_complete(&mut silero, samples, target)?;
+    if !plan.groups().is_empty() {
+        log_low_threshold(plan.chunk_count());
+    }
+    Ok(plan)
 }
+
+/// The Silero model of the meeting plan, when that is how `config` plans.
+#[cfg(feature = "whisper")]
+pub(crate) fn meeting_silero_path(config: &Config) -> Option<PathBuf> {
+    (chunk_transcription_strategy(config) == ChunkTranscriptionStrategy::SharedWhisperContext)
+        .then(|| resolve_vad_model_path(config))
+        .flatten()
+}
+
+/// How the cuts of a Silero plan are made, for the checkpoint settings. Change it
+/// when the same audio can get other groups.
+pub(crate) const SILERO_PLAN: &str = "silero-restarts-v1";
 
 /// Build the meeting decode plan. When Whisper is the active batch engine and
 /// a Silero VAD model is installed, use Silero to find speech chunks so quiet
@@ -2313,26 +2272,15 @@ pub(crate) fn plan_meeting_decode_chunks(
     let target = meeting_group_target(config);
 
     #[cfg(feature = "whisper")]
-    if chunk_transcription_strategy(config) == ChunkTranscriptionStrategy::SharedWhisperContext {
-        if let Some(vad_path) = resolve_vad_model_path(config) {
-            match detect_silero_meeting_chunks(&vad_path, samples) {
-                Ok(chunks) => {
-                    return (
-                        crate::decode_groups::DecodePlan::from_complete_chunks(
-                            &chunks,
-                            samples.len(),
-                            target,
-                        ),
-                        "silero",
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        vad_model = %vad_path.display(),
-                        error = %error,
-                        "Silero VAD failed while planning meeting chunks — falling back to energy VAD"
-                    );
-                }
+    if let Some(vad_path) = meeting_silero_path(config) {
+        match plan_with_silero(&vad_path, samples, target) {
+            Ok(plan) => return (plan, SILERO_PLAN),
+            Err(error) => {
+                tracing::warn!(
+                    vad_model = %vad_path.display(),
+                    error = %error,
+                    "Silero VAD failed while planning meeting chunks — falling back to energy VAD"
+                );
             }
         }
     }
@@ -8102,96 +8050,6 @@ Hello there.
             std::fs::write(&vad_file, b"fixture").unwrap();
             config.transcription.vad_model = "silero-v6.2.0".into();
             assert!(crate::sherpa_engine::silero_vad_available(&config));
-        }
-    }
-
-    #[test]
-    fn pack_silero_ranges_merges_short_pauses_respects_bounds_and_packs_into_decode_plan() {
-        const S: usize = 16_000;
-        let total = 120 * S;
-
-        // Empty / invalid inputs produce no chunks.
-        assert!(pack_silero_ranges_into_meeting_chunks(&[], total).is_empty());
-        assert!(pack_silero_ranges_into_meeting_chunks(&[(100, 200)], 0).is_empty());
-        assert!(
-            pack_silero_ranges_into_meeting_chunks(&[(500, 500), (600, 400)], total).is_empty()
-        );
-
-        // Short pause (400 ms < 800 ms) merges; long pause (2.0 s >= 800 ms) separates.
-        // Leading pad clamps to 0; trailing pad clamps to total.
-        let ranges = vec![
-            (10, 200),      // 0.1s..2.0s -> padded start clamps to 0
-            (240, 500),     // 2.4s..5.0s (400ms gap -> merges into first chunk)
-            (700, 950),     // 7.0s..9.5s (2.0s gap -> separate chunk)
-            (11990, 12050), // near/beyond end -> padded end clamps to total
-        ];
-        let chunks = pack_silero_ranges_into_meeting_chunks(&ranges, total);
-        assert_eq!(
-            chunks,
-            vec![
-                (0, 5 * S + SILERO_MEETING_PAD_SAMPLES),
-                (
-                    7 * S - SILERO_MEETING_PAD_SAMPLES,
-                    9 * S + S / 2 + SILERO_MEETING_PAD_SAMPLES
-                ),
-                (119 * S + 9 * S / 10 - SILERO_MEETING_PAD_SAMPLES, total),
-            ]
-        );
-
-        // Chunks feed cleanly into DecodePlan::from_complete_chunks without panicking.
-        let plan = crate::decode_groups::DecodePlan::from_complete_chunks(
-            &chunks,
-            total,
-            crate::decode_groups::WHISPER_GROUP_TARGET_SAMPLES,
-        );
-        assert_eq!(plan.chunk_count(), 3);
-        assert_eq!(plan.groups().len(), 1);
-    }
-
-    #[test]
-    fn pack_silero_ranges_breaks_at_natural_pause_before_30s_and_splits_monologues() {
-        const S: usize = 16_000;
-        let total = 150 * S;
-
-        // Three stretches separated by 300ms pauses (each < 800ms), totaling 35s:
-        // first two fit within 30s (0..22s), third pushes past 30s so it breaks
-        // cleanly at the natural 300ms pause midpoint without overlapping.
-        let natural = vec![
-            (100, 1100),  // 1s..11s
-            (1130, 2200), // 11.3s..22s (merges with first: 0.8s..22.2s = 21.4s <= 30s)
-            (2230, 3500), // 22.3s..35s (would be 34.4s > 30s -> splits at midpoint 22.15s)
-        ];
-        let chunks = pack_silero_ranges_into_meeting_chunks(&natural, total);
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0].0, S - SILERO_MEETING_PAD_SAMPLES);
-        assert_eq!(
-            chunks[0].1, chunks[1].0,
-            "overlapping pads split at gap midpoint"
-        );
-        assert_eq!(chunks[0].1, 22 * S + 15 * S / 100);
-        assert_eq!(chunks[1].1, 35 * S + SILERO_MEETING_PAD_SAMPLES);
-
-        // Uninterrupted 100s monologue still hard-splits at VAD_MAX_CHUNK_SAMPLES (45s).
-        let monologue = vec![(0, 10000)];
-        let mono_chunks = pack_silero_ranges_into_meeting_chunks(&monologue, total);
-        assert_eq!(mono_chunks.len(), 3);
-        assert_eq!(mono_chunks[0], (0, VAD_MAX_CHUNK_SAMPLES));
-        assert_eq!(
-            mono_chunks[1],
-            (VAD_MAX_CHUNK_SAMPLES, 2 * VAD_MAX_CHUNK_SAMPLES)
-        );
-        assert_eq!(
-            mono_chunks[2],
-            (
-                2 * VAD_MAX_CHUNK_SAMPLES,
-                100 * S + SILERO_MEETING_PAD_SAMPLES
-            )
-        );
-
-        // Every chunk pair across both cases is strictly non-overlapping and non-empty.
-        for pair in mono_chunks.windows(2) {
-            assert!(pair[0].0 < pair[0].1);
-            assert!(pair[0].1 <= pair[1].0);
         }
     }
 
