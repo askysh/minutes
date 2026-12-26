@@ -38,6 +38,7 @@ struct FakeMicrophone {
     /// Nothing is captured before this time.
     awake_ms: u64,
     held: Vec<f32>,
+    out_of_step: bool,
 }
 
 impl FakeMicrophone {
@@ -52,6 +53,7 @@ impl FakeMicrophone {
             stall_loses: false,
             awake_ms: 0,
             held: Vec::new(),
+            out_of_step: false,
         }
     }
 
@@ -72,9 +74,12 @@ impl FakeMicrophone {
         let mut samples_now = std::mem::take(&mut self.held);
         samples_now.extend(samples);
         let Self {
-            input, resampler, ..
+            input,
+            resampler,
+            out_of_step,
+            ..
         } = self;
-        let mut write = |resampled: &[f32]| input.push(resampled, now);
+        let mut write = |resampled: &[f32]| *out_of_step |= !input.push(resampled, now);
         resampler.process(samples_now.into_iter(), &mut [0.0; 1024], &mut write);
     }
 }
@@ -223,8 +228,14 @@ impl Call {
         self.play(now_ms - PACKET_MS);
         if now_ms % LOOP_MS == 0 {
             // The recorder asks the call side for this as well.
-            self.origin = self.engine.origin();
-            // `MicrophoneRecovery::poll` returns a microphone that has sent a chunk.
+            let before = std::mem::replace(&mut self.origin, self.engine.origin());
+            // `MicrophoneRecovery::poll` opens the microphone again after a sleep.
+            let out_of_step = |m: &FakeMicrophone| m.out_of_step || before != self.origin;
+            if self.microphone.as_ref().is_some_and(out_of_step) {
+                self.lose_microphone();
+                self.return_microphone(16_000).awake_ms = now_ms + 300;
+            }
+            // It returns a microphone that has sent a chunk.
             if self
                 .opening
                 .as_ref()
@@ -565,6 +576,19 @@ fn an_output_whose_late_spell_ends_stays_in_step() {
         call.late_output = (call.now_ms..call.now_ms + 250, late_ms);
         call.run(30_000);
         assert_in_step(call, 7);
+    }
+}
+
+/// The microphone survives the sleep, but it needs longer to wake up than the call side.
+#[test]
+fn a_microphone_that_wakes_up_late_is_in_step() {
+    for wakes_ms in [0, 200, 500, 1_000, 1_500] {
+        let mut call = Call::start();
+        call.run(11_000);
+        call.sleep(3_600_000);
+        call.microphone.as_mut().unwrap().awake_ms = call.now_ms + wakes_ms;
+        call.run(20_000);
+        assert_in_step(call, 5);
     }
 }
 

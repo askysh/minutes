@@ -27,7 +27,8 @@ const LATE: Duration = Duration::from_millis(250);
 const EARLY_BREAK: Duration = Duration::from_millis(100);
 const FIRST_CHUNK: i64 = SAMPLES_PER_SECOND / 10;
 
-/// The computer slept. The call side does not count that time either.
+/// The computer slept, and the call side does not count that time. A microphone wakes up
+/// at another moment than the call side, so its own pause does not say how long it was.
 const ASLEEP: Duration = Duration::from_secs(10);
 
 /// Below this level nobody speaks. It is about -54 dBFS.
@@ -95,19 +96,22 @@ impl MicrophoneClock {
 
     /// Writes `samples`, which arrived now, and silence in place of the audio that is lost.
     /// `write` also gets the time when sample zero was captured.
+    ///
+    /// Returns false after a sleep. The place of the audio is not known then, so the
+    /// microphone must be opened again.
     pub(crate) fn push(
         &mut self,
         samples: &[f32],
         now: Instant,
         mut write: impl FnMut(&[f32], Instant),
-    ) {
+    ) -> bool {
         let last = self.running.map_or(now, |(_, last)| last);
         let pause = now.saturating_duration_since(last);
-        let paused = pause > LATE;
-        if paused {
-            self.end_wait(now, &mut write);
+        if pause >= ASLEEP {
+            return false;
         }
-        if paused && pause < ASLEEP {
+        if pause > LATE {
+            self.end_wait(now, &mut write);
             self.waiting = Some(Waiting {
                 since: now,
                 least: i64::MAX,
@@ -119,12 +123,13 @@ impl MicrophoneClock {
             let missing = self.missing_before(samples, now);
             let origin = self.origin(now);
             write_silence(missing, |silence| write(silence, origin));
-            return write(samples, origin);
+            write(samples, origin);
+            return true;
         }
         self.held.extend_from_slice(samples);
         let behind = self.behind_at(now, self.held.len() as i64);
         let Some(waiting) = &mut self.waiting else {
-            return;
+            return true;
         };
         if behind < waiting.least_then.saturating_sub(NOTICEABLE) {
             waiting.since = now;
@@ -138,6 +143,7 @@ impl MicrophoneClock {
         if settled {
             self.end_wait(now, &mut write);
         }
+        true
     }
 
     /// Writes the audio that still waits, because the recording ends here.
@@ -181,12 +187,8 @@ impl MicrophoneClock {
             self.written = missing + count;
             return missing as usize;
         }
-        let (mut origin, last) = *self.running.get_or_insert((start, now));
+        let (origin, last) = *self.running.get_or_insert((start, now));
         let pause = now.saturating_duration_since(last);
-        if pause >= ASLEEP {
-            origin += pause;
-            self.behind.clear();
-        }
         self.running = Some((origin, now));
 
         let behind = self.behind_at(now, count);
@@ -273,10 +275,10 @@ mod tests {
             }
         }
 
-        fn packet(&mut self, arrives_ms: u64, level: f32) {
+        fn packet(&mut self, arrives_ms: u64, level: f32) -> bool {
             let now = self.start + Duration::from_millis(arrives_ms);
             let mut missing = 0;
-            self.clock.push(&[level; 160], now, |samples, _| {
+            let in_step = self.clock.push(&[level; 160], now, |samples, _| {
                 if samples[0] == 0.0 {
                     missing += samples.len();
                 }
@@ -285,6 +287,7 @@ mod tests {
             if missing > 0 {
                 self.inserted.push((arrives_ms, missing / 16));
             }
+            in_step
         }
 
         fn behind_ms(&self, now_ms: u64) -> i64 {
@@ -436,12 +439,14 @@ mod tests {
     }
 
     #[test]
-    fn sleep_is_not_recorded() {
+    fn a_microphone_that_slept_is_opened_again() {
         let mut microphone = Microphone::new();
         for index in 0..200_u64 {
             let slept = if index >= 100 { 3_600_000 } else { 0 };
-            microphone.packet(10 + index * 10 + slept, 0.001);
+            let in_step = microphone.packet(10 + index * 10 + slept, 0.001);
+            assert_eq!(in_step, index < 100);
         }
         assert_eq!(microphone.inserted, []);
+        assert_eq!(microphone.written, 16_000);
     }
 }

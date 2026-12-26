@@ -203,6 +203,8 @@ pub(crate) struct MicrophoneRecovery<S: MicrophoneSource> {
     rested: Option<Instant>,
     opened: Instant,
     proven: bool,
+    /// The origin at the last poll.
+    origin: Option<Instant>,
     polled: Instant,
     /// The time of day at the last poll. Not every clock counts the sleep of the computer.
     awake_at: DateTime<Local>,
@@ -223,6 +225,7 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
             rested: None,
             opened: now,
             proven: false,
+            origin: None,
             polled: now,
             awake_at: Local::now(),
             lost_since: None,
@@ -249,6 +252,16 @@ impl<S: MicrophoneSource> MicrophoneRecovery<S> {
         if let Some(candidate) = self.candidate.take_if(stale) {
             self.close(candidate.microphone);
             self.opening.start_over();
+        }
+        let slept = self
+            .origin
+            .replace(origin)
+            .is_some_and(|last| last != origin);
+        if slept && current.is_some() {
+            self.opening.start_over();
+            self.asking.start_over();
+            self.lost_since = Some(Local::now());
+            return Some(current.take());
         }
         if let Some(microphone) = current {
             if self.is_dead(microphone, now) {

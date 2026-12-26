@@ -270,12 +270,14 @@ impl ClockedInput {
         }
     }
 
-    pub(crate) fn push(&mut self, samples: &[f32], now: Instant) {
+    /// Returns false when the microphone must be opened again, as `MicrophoneClock::push`.
+    pub(crate) fn push(&mut self, samples: &[f32], now: Instant) -> bool {
         self.packets += 1;
         let (clock, mut send) = self.parts();
-        clock.push(samples, now, &mut send);
+        let in_step = clock.push(samples, now, &mut send);
         drop(send);
         self.lost.extend(self.clock.take_lost());
+        in_step
     }
 
     /// Sends the audio that still waits after a stall, because no more will be read.
@@ -361,6 +363,7 @@ impl AudioStream {
             accumulator.push(resampled, |index, samples| {
                 send_chunk(&tx, samples, index, Instant::now());
             });
+            true
         };
         Self::open(device, rx, Input::Counted(input), write)
     }
@@ -380,16 +383,26 @@ impl AudioStream {
         Self::open(device, rx, Input::Clocked(input), write)
     }
 
+    /// `write` returns false when the microphone must be opened again.
     fn open(
         device: &cpal::Device,
         receiver: Receiver<AudioChunk>,
         input: Input,
-        write: impl FnMut(&[f32]) + Send + 'static,
+        mut write: impl FnMut(&[f32]) -> bool + Send + 'static,
     ) -> Result<Self, CaptureError> {
         let stop = Arc::new(AtomicBool::new(false));
         let err_flag = Arc::new(AtomicBool::new(false));
-        let (stream, device_name, config) =
-            crate::resample::build_resampled_input_stream(device, &stop, &err_flag, write)?;
+        let out_of_step = Arc::clone(&err_flag);
+        let (stream, device_name, config) = crate::resample::build_resampled_input_stream(
+            device,
+            &stop,
+            &err_flag,
+            move |resampled: &[f32]| {
+                if !write(resampled) {
+                    out_of_step.store(true, Ordering::Relaxed);
+                }
+            },
+        )?;
 
         tracing::info!(device = %device_name, "streaming audio capture started");
 

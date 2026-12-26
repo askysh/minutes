@@ -583,3 +583,15 @@ fn a_lost_part_does_not_hold_the_time_of_sleep() {
     recording.time_until("Headset");
     assert_eq!(recording.recovery.lost_since, None);
 }
+
+/// It would place its audio by its own pause, which is longer than the one of the call.
+#[test]
+fn a_microphone_that_survives_the_sleep_joins_again_by_the_clock() {
+    let mut recording = Recording::with("Headset");
+    recording.now += Duration::from_secs(3_600);
+    recording.origin += Duration::from_secs(3_600);
+    recording.step();
+    assert_eq!(recording.name(), None);
+    recording.time_until("Headset");
+    assert_eq!(recording.windows.windows().streams.len(), 2);
+}
