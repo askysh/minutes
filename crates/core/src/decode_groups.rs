@@ -24,6 +24,8 @@
 //! recording, a group whose end is not known yet has no cut, and is left to
 //! the final pass. The final pass accepts a span only when its own plan is
 //! exactly the whole-source plan for that audio ([`DecodePlan::matches_span`]).
+//! With Silero, `silero_plan` makes the chunks and the cuts, and a host gets
+//! the cuts of either plan from [`crate::transcript_checkpoint::SpanPlanner`].
 //!
 //! The loop guard: when a line of a group with more than one chunk is a
 //! repetition loop ([`whisper_guard::find_repetition_loop`]), the group is
@@ -150,7 +152,7 @@ impl DecodeGroup {
 
     /// [`audio_samples`](Self::audio_samples) of this group with `chunk`
     /// added after its last chunk.
-    fn audio_samples_with(&self, (start, end): (usize, usize)) -> usize {
+    pub(crate) fn audio_samples_with(&self, (start, end): (usize, usize)) -> usize {
         self.audio_samples() + kept_pause(start - self.end()) + (end - start)
     }
 
@@ -193,6 +195,8 @@ pub struct DecodePlan {
     finished: usize,
     /// `cuts[k]` is where a span that ends with group `k` ends.
     cuts: Vec<usize>,
+    /// Places in a long silence where a span may start as well.
+    rests: Vec<usize>,
 }
 
 impl DecodePlan {
@@ -204,7 +208,7 @@ impl DecodePlan {
     }
 
     /// The plan for complete audio using pre-computed non-overlapping speech
-    /// chunks (for example from Silero VAD on the Whisper meeting path).
+    /// chunks.
     pub fn from_complete_chunks(
         chunks: &[(usize, usize)],
         len: usize,
@@ -251,7 +255,49 @@ impl DecodePlan {
             finished: cuts.len().min(groups.len()),
             groups,
             cuts,
+            rests: Vec::new(),
         }
+    }
+
+    /// The plan for complete audio with groups and cuts that a planner made
+    /// itself. There is one cut for each group.
+    pub(crate) fn from_planned(
+        groups: Vec<DecodeGroup>,
+        mut cuts: Vec<usize>,
+        rests: Vec<usize>,
+        chunk_count: usize,
+        len: usize,
+    ) -> Self {
+        debug_assert_eq!(groups.len(), cuts.len());
+        if groups.is_empty() {
+            cuts.push(len);
+        }
+        Self {
+            chunk_count,
+            finished: groups.len(),
+            groups,
+            cuts,
+            rests,
+        }
+    }
+
+    /// Places in a long silence, with no open group, where a span may start.
+    #[cfg(test)]
+    pub(crate) fn rests(&self) -> &[usize] {
+        &self.rests
+    }
+
+    /// Whether `[start, end)` begins and ends where this plan starts afresh, with
+    /// at least one group between. A planner that starts afresh there gives such a
+    /// span the groups of this plan when it plans the span alone.
+    pub(crate) fn has_span(&self, start: usize, end: usize) -> bool {
+        let starts_afresh = start == 0 || self.cuts.contains(&start) || self.rests.contains(&start);
+        starts_afresh
+            && self.cuts.contains(&end)
+            && self
+                .groups
+                .iter()
+                .any(|group| group.start() >= start && group.end() <= end)
     }
 
     /// VAD chunks in the planned audio.

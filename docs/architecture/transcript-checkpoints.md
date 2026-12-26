@@ -27,10 +27,14 @@ with or without checkpoints.
   completes. A checkpoint that cannot be written is dropped with a warning; the
   job still queues.
 
-Start and end a span only at a cut of the source's decode plan:
-`decode_groups::DecodePlan::for_growing_source(samples, target).cuts()`, where
-`samples` start at the source start or at an earlier cut. See
-[Decode groups](#decode-groups).
+Start and end a span only where the final pass can cut. A host gets these places
+from `transcript_checkpoint::SpanPlanner::new(config)`, one for each source. It
+gives the planner all samples of the source in order with `push(samples)`, and
+gets each span as soon as no later audio can change it. A span says if it has
+speech. A span without speech needs no transcription. Spans that follow each
+other can be joined and transcribed as one. The audio after the last span is left
+to the final pass. See [Decode groups](#decode-groups) and
+[Cuts with Silero](#cuts-with-silero).
 
 ## Reusing a decoder during capture
 
@@ -198,6 +202,7 @@ between accepted spans.
   another gets the same chunks and groups as the whole source. During a
   recording, a group whose end is not known yet, because the open chunk after it
   could still join it, has no cut. Stop leaves it to the final pass.
+  This is the rule of the energy chunker. The next section has the rule for Silero.
 - Loop guard: when a line of a group with more than one chunk is a repetition
   loop inside one segment (`whisper_guard::find_repetition_loop`: a phrase 4+
   times back to back, 16+ words), the group is decoded again once, one call per
@@ -225,6 +230,30 @@ between accepted spans.
   more word for each two seconds of it, and no loop. So the extra work is at most
   two short calls per suspect part, and it depends only on the audio of the group.
 - Other engines keep one call per chunk: their plan has one chunk per group.
+
+## Cuts with Silero
+
+When the Silero model is installed, the Whisper meeting path makes its chunks from
+Silero speech (`silero_plan`). Silero remembers what it heard. One pass over a
+whole source gives other speech ranges than a pass over a part of it, so the spans
+from a recording did not have the groups of the final pass. In one test with two
+stems, the final pass accepted 2 of 16 spans.
+
+So the detector starts again at fixed places, in the final pass and during the
+recording:
+
+- at the cut after each finished group,
+- after a chunk that ends 20 s or more after the last start,
+- after 20 s without speech.
+
+What the detector says after such a place depends only on the audio after it. A
+run is read only as far as later audio cannot change it. So the plan for the audio
+until now is the beginning of the plan for the whole source. A span from one cut to
+another has the same groups when it is planned alone, and the final pass accepts
+it by its two edges, without a second plan.
+
+The name of this rule, `silero-restarts-v1`, is part of the settings fingerprint.
+Change it when the same audio can get other groups.
 
 ## Equivalence
 
