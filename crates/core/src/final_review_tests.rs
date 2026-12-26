@@ -734,24 +734,29 @@ fn a_silent_recording_stops_by_itself() {
     );
 }
 
+/// No device ever opens.
+struct Nothing<M>(std::marker::PhantomData<fn() -> M>);
+
+impl<M: Microphone> MicrophoneSource for Nothing<M> {
+    type Microphone = M;
+
+    fn preferred(&self) -> Option<cpal::DeviceId> {
+        None
+    }
+
+    fn side(&self) -> Side {
+        Side::Microphone
+    }
+
+    fn open(&self, _attempt: u32, _origin: Instant) -> Result<M, CaptureError> {
+        Err(CaptureError::DeviceNotFound)
+    }
+}
+
 /// The user ends the call, switches the headset off, and forgets the recording. No device
 /// opens after that, on either side.
 #[test]
 fn a_recording_with_no_device_stops_by_itself() {
-    struct Nothing<M>(std::marker::PhantomData<fn() -> M>);
-    impl<M: Microphone> MicrophoneSource for Nothing<M> {
-        type Microphone = M;
-        fn preferred(&self) -> Option<cpal::DeviceId> {
-            None
-        }
-        fn side(&self) -> Side {
-            Side::Microphone
-        }
-        fn open(&self, _attempt: u32, _origin: Instant) -> Result<M, CaptureError> {
-            Err(CaptureError::DeviceNotFound)
-        }
-    }
-
     let start = Instant::now();
     let mut voice = MicrophoneRecovery::new(Nothing(Default::default()), start);
     let mut call = MicrophoneRecovery::new(Nothing(Default::default()), start);
@@ -773,6 +778,47 @@ fn a_recording_with_no_device_stops_by_itself() {
         follow_microphones(&mut in_person, &mut None, &queue, three, now);
     }
     assert_eq!(stops, [Some(660); 3]);
+}
+
+/// When a call with no microphone stops by itself, in seconds. `level` is the level of the
+/// call side.
+fn stops_with_only_the_call(level: f32) -> Option<u64> {
+    let start = Instant::now();
+    let mut voice = MicrophoneRecovery::new(Nothing(Default::default()), start);
+    let mut slots = DualSourceSlots::default();
+    slots.change_microphone(None, None, || false);
+    let mut guard = silent_guard(None);
+    for second in 0..900 {
+        let now = start + Duration::from_secs(second);
+        // See `update_audio_level_from_samples`.
+        let heard = (level * 2_000.0) as u32;
+        if matches!(guard.check_at(heard, false, now), SafetyAction::Stop(..)) {
+            return Some(second);
+        }
+        keep_microphone(&mut voice, &mut None, &mut slots, &mut guard, start, now);
+        for index in second * 10..second * 10 + 10 {
+            slots.queue_system(AudioChunk {
+                samples: vec![level; 1_600],
+                rms: level,
+                timestamp: now,
+                index,
+                source: SourceRole::Default,
+            });
+        }
+        let complete = slots.complete_slot(now, false);
+        while slots.take_slot(complete).is_some() {}
+    }
+    None
+}
+
+/// The headset is off, and the volume of the computer is very low. Some drivers apply it
+/// before the recording, so the guard hears silence. But somebody speaks.
+#[test]
+fn a_faint_call_with_no_microphone_goes_on() {
+    assert_eq!(stops_with_only_the_call(0.001), None);
+    // Nothing of this is in the file.
+    assert_eq!(stops_with_only_the_call(0.000_01), Some(660));
+    assert_eq!(stops_with_only_the_call(0.0), Some(660));
 }
 
 /// Call sides that can be opened from `from` on, and that die after `life`.

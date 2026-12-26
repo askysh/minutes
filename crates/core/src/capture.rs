@@ -2122,6 +2122,8 @@ struct DualSourceSlots {
     system: PendingSourceSlots,
     /// No microphone works now, so the call side is written without waiting for it.
     voice_missing: bool,
+    /// The call side had sound while no microphone worked.
+    call_goes_on: bool,
     /// The clock time of the first slot, for a call side that is placed by time.
     clock_origin: Option<Instant>,
     /// Slots that passed before the microphone sent its first sample.
@@ -2188,6 +2190,9 @@ impl DualSourceSlots {
     }
 
     fn queue_system(&mut self, chunk: AudioChunk) {
+        // Less than this is zero in the file.
+        let sounds = |sample: &f32| sample.abs() >= 1.0 / 32_768.0;
+        self.call_goes_on |= self.voice_missing && chunk.samples.iter().any(sounds);
         if self.by_time.is_some() {
             return self.queue_by_time(chunk, CALL);
         }
@@ -2876,6 +2881,9 @@ impl MicrophoneSource for CallSource {
 /// The time of silence goes on while a side is away. The user can end the call and switch
 /// the headset off, and only the silence stops the recording then. Sound on the side that
 /// works still counts, because the guard hears the mix.
+///
+/// Some drivers of Windows apply the volume first, so a call can be too faint for the guard.
+/// While no microphone works, each sound of the call counts.
 #[cfg(feature = "streaming")]
 fn keep_microphone<S: MicrophoneSource<Microphone = AudioStream>>(
     recovery: &mut MicrophoneRecovery<S>,
@@ -2890,7 +2898,7 @@ fn keep_microphone<S: MicrophoneSource<Microphone = AudioStream>>(
         slots.change_microphone(retired.as_ref(), origin, crate::streaming::is_mic_muted);
         recovery.close(retired);
     }
-    if recovery.has_come_back() {
+    if recovery.has_come_back() | std::mem::take(&mut slots.call_goes_on) {
         safety_guard.extend();
     }
 }
