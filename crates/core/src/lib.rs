@@ -235,6 +235,8 @@ pub mod sherpa_engine;
 #[cfg(feature = "engine-sherpa")]
 pub mod sherpa_plugin;
 #[cfg(any(feature = "whisper", test))]
+mod silero_plan;
+#[cfg(any(feature = "whisper", test))]
 pub(crate) mod speech_gate;
 pub(crate) mod stem_probe;
 pub mod stem_recovery;
@@ -285,7 +287,6 @@ pub mod vad;
 // session in `silero_vad` (when the `vad-ort` feature is on) feeds
 // real probabilities into the same FSM.
 #[cfg(feature = "streaming")]
-mod silero_plan;
 pub mod silero_smoothing;
 
 // Streaming Silero VAD via ort (ONNX Runtime). Only compiled when

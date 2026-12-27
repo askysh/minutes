@@ -28,9 +28,8 @@
 
 use crate::audio_enhance::AudioPurpose;
 use crate::config::Config;
-use crate::decode_groups::{DecodeGroup, DecodePlan};
+use crate::decode_groups::{DecodeGroup, DecodePlan, KnownGroups};
 use crate::error::TranscribeError;
-pub use crate::silero_plan::PlannedSpan;
 use crate::transcribe::{self, DecodeHints, TranscribeResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -74,11 +73,80 @@ pub struct CheckpointSpan {
     pub sherpa_fell_back_to_whisper: bool,
 }
 
+/// How Silero hears a source. The loader makes a quiet recording louder, and only the
+/// whole recording says that it is quiet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Hearing {
+    Normal,
+    /// The second try of a normal source, with the low threshold.
+    NormalAgain,
+    /// A quiet source, made louder for Silero by a fixed factor. The factor of the loader
+    /// depends on the loudest sample, and nobody knows that one while recording.
+    Quiet,
+    /// The second try of a quiet source.
+    QuietAgain,
+}
+
+#[cfg(any(feature = "whisper", test))]
+impl Hearing {
+    /// Each second try is after its first one.
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Normal,
+        Self::NormalAgain,
+        Self::Quiet,
+        Self::QuietAgain,
+    ];
+
+    pub(crate) fn is_quiet(self) -> bool {
+        matches!(self, Self::Quiet | Self::QuietAgain)
+    }
+
+    pub(crate) fn second_try(self) -> Option<Self> {
+        match self {
+            Self::Normal => Some(Self::NormalAgain),
+            Self::Quiet => Some(Self::QuietAgain),
+            Self::NormalAgain | Self::QuietAgain => None,
+        }
+    }
+}
+
+/// What the planner of a recording knew about the decode groups when it stopped. The
+/// final pass goes on from there, so it plans only the last seconds.
+///
+/// It is used only for the same audio and the same planner. Else the final pass plans the
+/// whole source, as it does without it. [`SpanPlanner::kept_plans`] makes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptPlan {
+    pub source: CheckpointSource,
+    /// [`SpanPlanner::planner_id`] of the planner that made it.
+    pub(crate) planner: String,
+    pub(crate) hearing: Hearing,
+    pub(crate) known: KnownGroups,
+    /// SHA-256 of the samples before `known.at`, as recorded.
+    pub(crate) pcm_sha256: String,
+}
+
+impl KeptPlan {
+    /// The groups to go on from, when this plan is for `samples` and this hearing.
+    #[cfg(any(feature = "whisper", test))]
+    pub(crate) fn known_groups(&self, hearing: Hearing, samples: &[f32]) -> Option<&KnownGroups> {
+        let known = &self.known;
+        (self.hearing == hearing
+            && known.fit(samples.len())
+            && self.pcm_sha256 == pcm_digest(&samples[..known.at]))
+        .then_some(known)
+    }
+}
+
 /// The spans a host transcribed while recording. Order does not matter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptCheckpoint {
     pub version: u32,
     pub spans: Vec<CheckpointSpan>,
+    /// The plans of the sources until Stop. Empty in older checkpoints on disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plans: Vec<KeptPlan>,
 }
 
 impl Default for TranscriptCheckpoint {
@@ -86,13 +154,14 @@ impl Default for TranscriptCheckpoint {
         Self {
             version: CHECKPOINT_VERSION,
             spans: Vec::new(),
+            plans: Vec::new(),
         }
     }
 }
 
 impl TranscriptCheckpoint {
     pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
+        self.spans.is_empty() && self.plans.is_empty()
     }
 
     /// Spans for `source`, sorted by start.
@@ -103,6 +172,13 @@ impl TranscriptCheckpoint {
         let mut spans: Vec<_> = self.spans.iter().filter(|s| s.source == source).collect();
         spans.sort_by_key(|s| (s.start_sample, s.end_sample));
         spans
+    }
+
+    /// Plans for `source`.
+    pub(crate) fn plans_for(&self, source: CheckpointSource) -> Vec<&KeptPlan> {
+        let known = self.version == CHECKPOINT_VERSION;
+        let plans = self.plans.iter().filter(|_| known);
+        plans.filter(|plan| plan.source == source).collect()
     }
 }
 
@@ -277,61 +353,133 @@ pub fn transcribe_span(
     SpanTranscriber::new(config, hints).transcribe_span(samples, start_sample, source)
 }
 
+/// A part of a source that no later audio can change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedSpan {
+    /// Samples `[start, end)` of the source.
+    pub range: std::ops::Range<u64>,
+    /// `false` when nobody speaks in it. There is nothing to transcribe then.
+    pub has_speech: bool,
+}
+
+/// Why a [`SpanPlanner`] gives no more spans.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlanError {
+    /// A planner needs all samples of its source in order.
+    #[error("the planner needs sample {expected} next, and got sample {got}")]
+    SkippedSamples { expected: u64, got: u64 },
+    #[error("speech detection failed: {0}")]
+    Detector(String),
+    #[error("the planner stopped after an earlier error")]
+    Stopped,
+}
+
 /// Says where a host can cut a source that is still recording, so that the
 /// final pass accepts each span. It plans like the final pass, with Silero or
 /// with energy, and it gives a span as soon as no later audio can change it.
 ///
-/// Use one planner for each source, and give it all samples of the source in
-/// order. A host can join spans that follow each other and transcribe them
-/// as one. Audio after the last span is left to the final pass.
+/// Use one planner for each source. A host can join spans that follow each
+/// other and transcribe them as one. Audio after the last span is left to the
+/// final pass. Put [`kept_plans`](Self::kept_plans) into the checkpoint, so
+/// that the final pass does not plan the whole source again.
 pub struct SpanPlanner {
-    plan: GrowingSource,
+    plan: Growing,
+    id: String,
+    /// The number of samples until now.
+    received: u64,
 }
 
-enum GrowingSource {
+enum Growing {
     #[cfg(feature = "whisper")]
-    Silero(crate::silero_plan::GrowingPlan<transcribe::Silero>),
+    Silero(crate::silero_plan::GrowingSource<transcribe::Silero>),
     Energy(GrowingEnergyPlan),
-    /// The detector failed. The final pass transcribes the rest.
+    /// An error came. The final pass transcribes the rest.
     Stopped,
 }
 
 impl SpanPlanner {
     pub fn new(config: &Config) -> Self {
-        let target = transcribe::meeting_group_target(config);
         #[cfg(feature = "whisper")]
         if let Some(path) = transcribe::meeting_silero_path(config) {
-            match transcribe::Silero::load(&path) {
-                Ok(silero) => {
-                    let plan = crate::silero_plan::GrowingPlan::new(silero, target);
+            match transcribe::SileroPlanner::load(&path, config)
+                .and_then(|silero| Ok((silero.growing_source()?, silero.id)))
+            {
+                Ok((plan, id)) => {
                     return Self {
-                        plan: GrowingSource::Silero(plan),
-                    };
+                        plan: Growing::Silero(plan),
+                        id,
+                        received: 0,
+                    }
                 }
                 Err(error) => tracing::warn!(vad_model = %path.display(), error = %error,
                     "Silero VAD did not load; planning spans with energy"),
             }
         }
+        let target = transcribe::meeting_group_target(config);
         Self {
-            plan: GrowingSource::Energy(GrowingEnergyPlan::new(target)),
+            plan: Growing::Energy(GrowingEnergyPlan::new(target)),
+            id: format!("energy;target={target}"),
+            received: 0,
         }
     }
 
-    /// Adds the next canonical 16 kHz mono samples of the source. Returns the
-    /// spans that are known now. They follow each other from the source start.
-    pub fn push(&mut self, samples: &[f32]) -> Vec<PlannedSpan> {
-        let spans = match &mut self.plan {
-            #[cfg(feature = "whisper")]
-            GrowingSource::Silero(plan) => plan.push(samples),
-            GrowingSource::Energy(plan) => Ok(plan.push(samples)),
-            GrowingSource::Stopped => Ok(Vec::new()),
+    /// Names how this planner cuts: `silero-` or `energy`, and all that its cuts depend on.
+    /// Two planners with the same name give the same spans for the same audio.
+    pub fn planner_id(&self) -> &str {
+        &self.id
+    }
+
+    /// Adds canonical 16 kHz mono samples that start at `start_sample` of the source. They
+    /// must follow the samples before. Returns the spans that are known now. They follow
+    /// each other from the source start.
+    ///
+    /// After an error the planner gives no more spans. The spans before stay good.
+    pub fn push(
+        &mut self,
+        start_sample: u64,
+        samples: &[f32],
+    ) -> Result<Vec<PlannedSpan>, PlanError> {
+        let spans = if start_sample != self.received && !matches!(self.plan, Growing::Stopped) {
+            Err(PlanError::SkippedSamples {
+                expected: self.received,
+                got: start_sample,
+            })
+        } else {
+            match &mut self.plan {
+                #[cfg(feature = "whisper")]
+                Growing::Silero(plan) => plan.push(samples).map_err(PlanError::Detector),
+                Growing::Energy(plan) => Ok(plan.push(samples)),
+                Growing::Stopped => Err(PlanError::Stopped),
+            }
         };
-        spans.unwrap_or_else(|error| {
-            tracing::warn!(error = %error,
-                "cannot plan more spans; the rest is transcribed after Stop");
-            self.plan = GrowingSource::Stopped;
-            Vec::new()
-        })
+        match &spans {
+            Ok(_) => self.received += samples.len() as u64,
+            Err(_) => self.plan = Growing::Stopped,
+        }
+        spans
+    }
+
+    /// What the planner knows now, for [`TranscriptCheckpoint::plans`]. It is empty when
+    /// the source is planned with energy, because that takes no time, and after an error.
+    pub fn kept_plans(&self, source: CheckpointSource) -> Vec<KeptPlan> {
+        match &self.plan {
+            #[cfg(feature = "whisper")]
+            Growing::Silero(plan) => {
+                let kept = plan.kept();
+                kept.map(|(hearing, known, pcm_sha256)| KeptPlan {
+                    source,
+                    planner: self.id.clone(),
+                    hearing,
+                    known,
+                    pcm_sha256,
+                })
+                .collect()
+            }
+            Growing::Energy(_) | Growing::Stopped => {
+                let _ = source;
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -427,7 +575,7 @@ impl SpanTranscriber {
                     .into(),
             ));
         }
-        let (plan, vad_source) = transcribe::plan_meeting_decode_chunks(samples, &config);
+        let (plan, vad_source) = transcribe::plan_meeting_span(samples, &config);
         let clock_offset = usize::try_from(start_sample).map_err(|_| {
             TranscribeError::UnsupportedFormat("span starts past the audio budget".into())
         })?;
@@ -490,7 +638,7 @@ const SAVE_EVERY_SAMPLES: usize = 120 * SAMPLE_RATE as usize;
 
 /// Final-pass meeting transcription of one source that reuses accepted
 /// `spans` of it. `config` and `hints` are the ones the final pass would use
-/// for the source (see [`source_inputs`]).
+/// for the source (see [`source_inputs`]). `plans` are those of the recording.
 ///
 /// With `progress`, finished groups are saved there as spans of this source,
 /// about every two minutes of audio, and the rest of the source when its last
@@ -503,23 +651,22 @@ pub(crate) fn transcribe_meeting_with_spans(
     config: &Config,
     hints: &DecodeHints,
     spans: &[&CheckpointSpan],
+    plans: &[&KeptPlan],
     progress: Option<&mut CheckpointFile>,
 ) -> Result<TranscribeResult, TranscribeError> {
     transcribe::ensure_ambient_audio_path(audio_path)?;
-    let samples = transcribe::load_audio_samples_with_format(
-        audio_path,
-        hints.audio_format_extension(),
-        config,
-    )?;
+    let mut samples =
+        transcribe::load_audio_as_recorded(audio_path, hints.audio_format_extension(), config)?;
     let bypass = transcribe::should_bypass_meeting_chunk_rotation(
         config,
         crate::pipeline::private_audio_processing_available(),
     ) || transcribe::sherpa_uses_native_vad(config);
     if bypass {
-        return transcribe::transcribe_meeting_samples(audio_path, &samples, config, hints);
+        return transcribe::transcribe_dispatch(audio_path, config, hints);
     }
 
-    let (plan, vad_source) = transcribe::plan_meeting_decode_chunks(&samples, config);
+    let (plan, vad_source) = transcribe::plan_meeting_decode_chunks(&samples, config, plans);
+    crate::audio_budget::normalize_in_place(&mut samples);
     // As in `transcribe_meeting_samples_with_plan`, and before accepting spans.
     if !transcribe::has_enough_chunks(&plan, vad_source, hints) {
         return transcribe::transcribe_without_plan(audio_path, config, hints, vad_source);
@@ -903,13 +1050,27 @@ fn fingerprint_with_strategy(config: &Config, hints: &DecodeHints, strategy: &st
     hex(&hasher.finalize())
 }
 
-fn pcm_digest(samples: &[f32]) -> String {
-    let mut hasher = Sha256::new();
-    for chunk in samples.chunks(8192) {
-        let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
-        hasher.update(&bytes);
+/// SHA-256 of samples as little-endian `f32`.
+#[derive(Clone, Default)]
+pub(crate) struct PcmDigest(Sha256);
+
+impl PcmDigest {
+    pub(crate) fn update(&mut self, samples: &[f32]) {
+        for chunk in samples.chunks(8192) {
+            let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+            self.0.update(&bytes);
+        }
     }
-    hex(&hasher.finalize())
+
+    pub(crate) fn finish(self) -> String {
+        hex(&self.0.finalize())
+    }
+}
+
+fn pcm_digest(samples: &[f32]) -> String {
+    let mut digest = PcmDigest::default();
+    digest.update(samples);
+    digest.finish()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1057,47 +1218,12 @@ mod tests {
     }
 
     #[test]
-    fn a_side_that_silero_planned_is_never_transcribed_as_a_whole() {
-        use transcribe::{has_enough_chunks, transcribe_without_plan, SILERO_PLAN};
-        let plan = |chunks: &[(usize, usize)]| DecodePlan::from_complete_chunks(chunks, RATE, 0);
-        let (none, one, two) = (plan(&[]), plan(&[(0, 9)]), plan(&[(0, 9), (20, 29)]));
-        let (config, side) = source_inputs(
-            CheckpointSource::Voice,
-            &Config::default(),
-            &DecodeHints::default(),
-        );
-        let recording = DecodeHints::default();
-        for (vad, hints, enough) in [
-            (SILERO_PLAN, &side, [false, true, true]),
-            // The level of the sound says less, and one file has all voices.
-            ("energy", &side, [false, false, true]),
-            (SILERO_PLAN, &recording, [false, false, true]),
-        ] {
-            let plans = [&none, &one, &two];
-            assert_eq!(
-                plans.map(|plan| has_enough_chunks(plan, vad, hints)),
-                enough
-            );
-        }
-        // The file is not there, so any try to read it is another error.
-        let missing = Path::new("missing.voice.wav");
-        let without = |hints, vad| transcribe_without_plan(missing, &config, hints, vad);
-        assert!(matches!(
-            without(&side, SILERO_PLAN),
-            Err(TranscribeError::EmptyTranscript(0))
-        ));
-        assert!(!matches!(
-            without(&side, "energy"),
-            Err(TranscribeError::EmptyTranscript(_))
-        ));
-    }
-
-    #[test]
     fn unknown_checkpoint_versions_offer_no_spans() {
         let audio = ramp(16_000);
         let checkpoint = TranscriptCheckpoint {
             version: CHECKPOINT_VERSION + 1,
             spans: vec![span(CheckpointSource::Voice, 0, &audio, "s")],
+            ..Default::default()
         };
         assert!(checkpoint.spans_for(CheckpointSource::Voice).is_empty());
     }
@@ -1282,12 +1408,14 @@ mod tests {
         config.transcription.vad_model = String::new();
         let samples = call_with_a_monologue();
         let mut planner = SpanPlanner::new(&config);
+        assert!(planner.planner_id().starts_with("energy"));
         let mut spans = Vec::new();
-        for part in samples.chunks(RATE / 10) {
-            for span in planner.push(part) {
+        for (index, part) in samples.chunks(RATE / 10).enumerate() {
+            for span in planner.push((index * RATE / 10) as u64, part).unwrap() {
                 spans.push(span_of(&samples, span.range));
             }
         }
+        assert!(planner.kept_plans(CheckpointSource::Voice).is_empty());
         assert!(spans.len() > 8, "{}", spans.len());
         let target = transcribe::meeting_group_target(&config);
         let plan = DecodePlan::for_source(&samples, target);
@@ -1297,9 +1425,111 @@ mod tests {
             spans.len()
         );
         let mut silence = SpanPlanner::new(&config);
-        let spans = silence.push(&vec![0.0; 70 * RATE]);
+        let spans = silence.push(0, &vec![0.0; 70 * RATE]).unwrap();
         assert_eq!(spans.len(), 1);
         assert!(!spans[0].has_speech);
+    }
+
+    #[test]
+    fn a_planner_stops_when_samples_are_missing() {
+        let mut config = Config::default();
+        config.transcription.vad_model = String::new();
+        for got in [RATE as u64 + 1, 0] {
+            let mut planner = SpanPlanner::new(&config);
+            assert_eq!(planner.push(0, &vec![0.0; RATE]), Ok(Vec::new()));
+            let expected = RATE as u64;
+            assert_eq!(
+                planner.push(got, &[0.0; 10]),
+                Err(PlanError::SkippedSamples { expected, got })
+            );
+            assert_eq!(planner.push(expected, &[0.0; 10]), Err(PlanError::Stopped));
+        }
+    }
+
+    #[test]
+    fn plans_are_saved_beside_the_spans_and_older_files_still_load() {
+        let plan = KeptPlan {
+            source: CheckpointSource::System,
+            planner: "silero".into(),
+            hearing: Hearing::QuietAgain,
+            known: KnownGroups {
+                at: 900,
+                open_group: None,
+                groups: vec![DecodeGroup {
+                    chunks: vec![(100, 400), (500, 800)],
+                }],
+                cuts: vec![850],
+                rests: Vec::new(),
+                chunks: 2,
+            },
+            pcm_sha256: "digest".into(),
+        };
+        let checkpoint = TranscriptCheckpoint {
+            plans: vec![plan.clone()],
+            ..Default::default()
+        };
+        assert!(
+            !checkpoint.is_empty(),
+            "a quiet call has a plan and no span"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("job.checkpoint.json");
+        save_checkpoint_file(&path, &checkpoint).unwrap();
+        let mut file = CheckpointFile::open(&path);
+        assert_eq!(file.checkpoint(), &checkpoint);
+        // The final pass saves its spans in the same file.
+        file.add(span(CheckpointSource::System, 0, &ramp(100), "s"))
+            .unwrap();
+        let loaded = load_checkpoint_file(&path).unwrap();
+        assert_eq!(loaded.plans_for(CheckpointSource::System), [&plan]);
+        assert!(loaded.plans_for(CheckpointSource::Voice).is_empty());
+        let old = load(r#"{"version":1,"spans":[]}"#);
+        assert!(old.is_empty());
+        let other = TranscriptCheckpoint {
+            version: 2,
+            ..checkpoint
+        };
+        assert!(other.plans_for(CheckpointSource::System).is_empty());
+    }
+
+    fn load(json: &str) -> TranscriptCheckpoint {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_side_that_silero_planned_is_never_transcribed_as_a_whole() {
+        use transcribe::{has_enough_chunks, transcribe_without_plan, SILERO_PLAN};
+        let plan = |chunks: &[(usize, usize)]| DecodePlan::from_complete_chunks(chunks, RATE, 0);
+        let (none, one, two) = (plan(&[]), plan(&[(0, 9)]), plan(&[(0, 9), (20, 29)]));
+        let (config, side) = source_inputs(
+            CheckpointSource::Voice,
+            &Config::default(),
+            &DecodeHints::default(),
+        );
+        let recording = DecodeHints::default();
+        for (vad, hints, enough) in [
+            (SILERO_PLAN, &side, [false, true, true]),
+            // The level of the sound says less, and one file has all voices.
+            ("energy", &side, [false, false, true]),
+            (SILERO_PLAN, &recording, [false, false, true]),
+        ] {
+            let plans = [&none, &one, &two];
+            assert_eq!(
+                plans.map(|plan| has_enough_chunks(plan, vad, hints)),
+                enough
+            );
+        }
+        // The file is not there, so any try to read it is another error.
+        let missing = Path::new("missing.voice.wav");
+        let without = |hints, vad| transcribe_without_plan(missing, &config, hints, vad);
+        assert!(matches!(
+            without(&side, SILERO_PLAN),
+            Err(TranscribeError::EmptyTranscript(0))
+        ));
+        assert!(!matches!(
+            without(&side, "energy"),
+            Err(TranscribeError::EmptyTranscript(_))
+        ));
     }
 
     #[test]
@@ -1330,6 +1560,7 @@ mod tests {
             &config,
             &hints,
             &[&second, &first],
+            &[],
             None,
         )
         .unwrap();
@@ -1375,6 +1606,7 @@ mod tests {
             &config,
             &hints,
             &spans,
+            &[],
             None,
         )
         .unwrap();
@@ -1617,6 +1849,7 @@ mod tests {
         let future = TranscriptCheckpoint {
             version: CHECKPOINT_VERSION + 1,
             spans: vec![span(CheckpointSource::Voice, 0, &audio, "s")],
+            ..Default::default()
         };
         std::fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
         assert_eq!(load_checkpoint_file(&path), None);

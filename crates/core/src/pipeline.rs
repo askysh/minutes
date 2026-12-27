@@ -2565,6 +2565,12 @@ fn transcribe_prepared_input_with_hints(
             .map(|checkpoint| checkpoint.spans_for(source))
             .unwrap_or_default()
     };
+    let plans_for = |source| {
+        offered
+            .as_ref()
+            .map(|checkpoint| checkpoint.plans_for(source))
+            .unwrap_or_default()
+    };
     if input_authority.is_none() {
         if let PreparedTranscriptionInput::IndependentStems(stems) = prepared {
             // Sequential calls bound model memory; this is final processing,
@@ -2584,13 +2590,15 @@ fn transcribe_prepared_input_with_hints(
                     let (source_config, source_hints) =
                         checkpoints::source_inputs(source, config, &decode_hints);
                     let spans = spans_for(source);
-                    if !spans.is_empty() || progress.is_some() {
+                    let plans = plans_for(source);
+                    if !spans.is_empty() || !plans.is_empty() || progress.is_some() {
                         return checkpoints::transcribe_meeting_with_spans(
                             path,
                             source,
                             &source_config,
                             &source_hints,
                             &spans,
+                            &plans,
                             progress.as_mut(),
                         );
                     }
@@ -2605,13 +2613,15 @@ fn transcribe_prepared_input_with_hints(
         }
         if let PreparedTranscriptionInput::Original = prepared {
             let spans = spans_for(CheckpointSource::Recording);
-            if !spans.is_empty() || progress.is_some() {
+            let plans = plans_for(CheckpointSource::Recording);
+            if !spans.is_empty() || !plans.is_empty() || progress.is_some() {
                 let transcription = checkpoints::transcribe_meeting_with_spans(
                     original,
                     CheckpointSource::Recording,
                     config,
                     &decode_hints,
                     &spans,
+                    &plans,
                     progress.as_mut(),
                 )?;
                 return Ok(PreparedTranscriptionResult {
