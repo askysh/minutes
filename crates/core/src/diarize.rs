@@ -1103,6 +1103,16 @@ pub fn classify_stem_signal(path: &Path) -> StemSignal {
     }
 }
 
+/// A WAV reader over a buffer. `hound` asks its reader for one sample at a
+/// time, so an open file without a buffer costs one system call for each
+/// sample: minutes for an hour of audio. `hound::WavReader::open` has a buffer
+/// of its own.
+fn buffered_wav_reader<R: std::io::Read>(
+    reader: R,
+) -> hound::Result<hound::WavReader<std::io::BufReader<R>>> {
+    hound::WavReader::new(std::io::BufReader::new(reader))
+}
+
 /// Return true when a WAV stem contains detectable signal in any one-second
 /// window. Non-critical legacy callers use this convenience projection; any
 /// preservation decision must use `classify_stem_signal` so an invalid or
@@ -1127,7 +1137,7 @@ fn stem_has_audio_with_cancellation(
         return Ok(false);
     }
     match crate::pipeline::authorized_audio_stdin(path) {
-        Ok(Some(file)) => hound::WavReader::new(file)
+        Ok(Some(file)) => buffered_wav_reader(file)
             .map_err(|error| error.to_string())
             .and_then(|reader| stem_reader_has_audio(reader, cancellation)),
         Ok(None) => hound::WavReader::open(path)
@@ -1185,7 +1195,7 @@ fn stem_probe_observed_signal_with_cancellation(
     cancellation: &DiarizationCancellation,
 ) -> ObservedSignal {
     match crate::pipeline::authorized_audio_stdin(path) {
-        Ok(Some(file)) => hound::WavReader::new(file)
+        Ok(Some(file)) => buffered_wav_reader(file)
             .map(|reader| stem_reader_observed_signal(reader, cancellation))
             .unwrap_or_default(),
         Ok(None) => hound::WavReader::open(path)
@@ -4301,7 +4311,7 @@ fn load_wav_audio<R: std::io::Read>(
     reader: R,
     cancellation: &DiarizationCancellation,
 ) -> Result<(Vec<f32>, u32), Box<dyn std::error::Error>> {
-    let reader = hound::WavReader::new(reader)?;
+    let reader = buffered_wav_reader(reader)?;
     let spec = reader.spec();
     let sample_rate = spec.sample_rate;
     let channels = usize::from(spec.channels);
@@ -5014,6 +5024,44 @@ mod tests {
             let canonical_limit = (source_limit as u128 * 16_000_u128) / sample_rate as u128;
             assert_eq!(canonical_limit, MAX_DIARIZATION_SAMPLES as u128);
         }
+    }
+
+    /// Counts how often the decoder asks the file for bytes.
+    struct CountedReads<R> {
+        inner: R,
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl<R: std::io::Read> std::io::Read for CountedReads<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.calls.set(self.calls.get() + 1);
+            self.inner.read(buffer)
+        }
+    }
+
+    #[cfg(feature = "diarize")]
+    #[test]
+    fn diarization_wav_decoding_does_not_read_one_sample_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("speech.wav");
+        write_i16_wav(&path, 16_000, 1, 32_000, |frame, _| (frame % 200) as i16);
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let reader = CountedReads {
+            inner: std::fs::File::open(&path).unwrap(),
+            calls: calls.clone(),
+        };
+
+        let cancellation = DiarizationCancellation::new(Duration::from_secs(30));
+        let (samples, _) = load_wav_audio(reader, &cancellation).unwrap();
+
+        assert_eq!(samples.len(), 32_000);
+        let expected = |frame: usize| (frame % 200) as f32 / 32_768.0;
+        assert!((0..samples.len()).all(|frame| samples[frame] == expected(frame)));
+        assert!(
+            calls.get() < 100,
+            "{} reads for 64 KB of samples",
+            calls.get()
+        );
     }
 
     #[cfg(feature = "diarize")]
