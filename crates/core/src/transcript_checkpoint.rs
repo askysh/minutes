@@ -520,10 +520,9 @@ pub(crate) fn transcribe_meeting_with_spans(
     }
 
     let (plan, vad_source) = transcribe::plan_meeting_decode_chunks(&samples, config);
-    // Match `transcribe_meeting_samples`: recordings with fewer than
-    // MIN_MEETING_CHUNKS always take whole-file dispatch before accepting spans.
-    if plan.chunk_count() < transcribe::MIN_MEETING_CHUNKS {
-        return transcribe::transcribe_dispatch(audio_path, config, hints);
+    // As in `transcribe_meeting_samples_with_plan`, and before accepting spans.
+    if !transcribe::has_enough_chunks(&plan, vad_source, hints) {
+        return transcribe::transcribe_without_plan(audio_path, config, hints, vad_source);
     }
 
     let pass = SourcePass::with_plan(
@@ -574,9 +573,8 @@ pub(crate) fn transcribe_meeting_with_spans(
 
     match transcribe::finish_chunk_lines(out) {
         Some(result) if transcribe::meets_meeting_min_words(&result, config) => Ok(result),
-        // No text anywhere (or below the recording word minimum), so let the
-        // whole-file path decide what that means, as the meeting path does.
-        _ => transcribe::transcribe_dispatch(audio_path, config, hints),
+        // No text anywhere (or below the recording word minimum).
+        _ => transcribe::transcribe_without_plan(audio_path, config, hints, vad_source),
     }
 }
 
@@ -1056,6 +1054,42 @@ mod tests {
         assert_eq!(system.len(), 2);
         assert_eq!(system[0].start_sample, 0);
         assert_eq!(checkpoint.spans_for(CheckpointSource::Recording).len(), 0);
+    }
+
+    #[test]
+    fn a_side_that_silero_planned_is_never_transcribed_as_a_whole() {
+        use transcribe::{has_enough_chunks, transcribe_without_plan, SILERO_PLAN};
+        let plan = |chunks: &[(usize, usize)]| DecodePlan::from_complete_chunks(chunks, RATE, 0);
+        let (none, one, two) = (plan(&[]), plan(&[(0, 9)]), plan(&[(0, 9), (20, 29)]));
+        let (config, side) = source_inputs(
+            CheckpointSource::Voice,
+            &Config::default(),
+            &DecodeHints::default(),
+        );
+        let recording = DecodeHints::default();
+        for (vad, hints, enough) in [
+            (SILERO_PLAN, &side, [false, true, true]),
+            // The level of the sound says less, and one file has all voices.
+            ("energy", &side, [false, false, true]),
+            (SILERO_PLAN, &recording, [false, false, true]),
+        ] {
+            let plans = [&none, &one, &two];
+            assert_eq!(
+                plans.map(|plan| has_enough_chunks(plan, vad, hints)),
+                enough
+            );
+        }
+        // The file is not there, so any try to read it is another error.
+        let missing = Path::new("missing.voice.wav");
+        let without = |hints, vad| transcribe_without_plan(missing, &config, hints, vad);
+        assert!(matches!(
+            without(&side, SILERO_PLAN),
+            Err(TranscribeError::EmptyTranscript(0))
+        ));
+        assert!(!matches!(
+            without(&side, "energy"),
+            Err(TranscribeError::EmptyTranscript(_))
+        ));
     }
 
     #[test]
