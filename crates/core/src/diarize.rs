@@ -496,7 +496,7 @@ pub fn apply_confirmed_names(transcript: &str, attributions: &[SpeakerAttributio
     output
 }
 
-fn is_non_lexical_event_text(text: &str) -> bool {
+pub(crate) fn is_non_lexical_event_text(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed.starts_with('[') && trimmed.ends_with(']')
 }
@@ -3272,8 +3272,9 @@ fn starts_lowercase_word(word: &str) -> bool {
 }
 
 /// The sentence is over, or somebody broke off or was interrupted.
-fn closes_a_sentence(word: &str) -> bool {
-    word.trim_end_matches(['"', '\'', ')', ']', '”', '’', '»', '」'])
+pub(crate) fn closes_a_sentence(text: &str) -> bool {
+    text.trim_end()
+        .trim_end_matches(['"', '\'', ')', ']', '”', '’', '»', '」'])
         .ends_with([
             '.', '?', '!', '…', '-', '–', '—', '।', '॥', '。', '？', '！', '؟', '۔',
         ])

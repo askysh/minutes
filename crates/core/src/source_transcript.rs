@@ -348,6 +348,72 @@ fn voice_of_line<'a>(
     .then_some(speaker)
 }
 
+/// A joined line has at most this many words.
+const MAX_JOINED_WORDS: usize = 30;
+/// A joined line lasts at most this long, so its timestamp stays near each word.
+const MAX_JOINED_SECS: f64 = 20.0;
+/// A longer pause ends the line, also in the middle of a sentence. The next
+/// person often starts after one, and the diarizer can miss that.
+const MAX_JOINED_PAUSE_SECS: f64 = 0.3;
+
+/// A line of the transcript with its final label.
+struct LabelledLine {
+    /// The person, when one was told. Only their lines are joined.
+    speaker: Option<String>,
+    source: CaptureSource,
+    timestamp: Option<String>,
+    start: f64,
+    end: f64,
+    /// The text, or the whole rendered line when there is no person.
+    text: String,
+}
+
+impl LabelledLine {
+    fn takes(&self, next: &LabelledLine) -> bool {
+        let words = |line: &LabelledLine| line.text.split_whitespace().count();
+        self.speaker.is_some()
+            && self.speaker == next.speaker
+            && self.source == next.source
+            && !crate::diarize::closes_a_sentence(&self.text)
+            && !crate::diarize::is_non_lexical_event_text(&self.text)
+            && !crate::diarize::is_non_lexical_event_text(&next.text)
+            && next.start - self.end <= MAX_JOINED_PAUSE_SECS
+            && next.end - self.start <= MAX_JOINED_SECS
+            && words(self) + words(next) <= MAX_JOINED_WORDS
+    }
+
+    fn render(&self) -> String {
+        match (&self.speaker, &self.timestamp) {
+            (Some(speaker), Some(ts)) => {
+                format!(
+                    "[{speaker} {ts}] [{}] {}\n",
+                    source_label(self.source),
+                    self.text
+                )
+            }
+            _ => format!("{}\n", self.text),
+        }
+    }
+}
+
+/// Joins the lines of one person until a sentence ends. Whisper can cut a
+/// sentence into lines of a few words. A line of the other source in between,
+/// another label, or a line without a person ends the joined line.
+fn join_open_sentences(lines: impl Iterator<Item = LabelledLine>) -> Vec<LabelledLine> {
+    let mut joined: Vec<LabelledLine> = Vec::new();
+    for line in lines {
+        match joined.last_mut() {
+            Some(last) if last.takes(&line) => {
+                last.text.push(' ');
+                last.text.push_str(&line.text);
+                last.end = last.end.max(line.end);
+            }
+            _ => joined.push(line),
+        }
+    }
+    joined
+}
+
 impl SourceTranscript {
     fn render(&self) -> String {
         self.lines
@@ -377,26 +443,28 @@ impl SourceTranscript {
                 "SPEAKER_0" | "SPEAKER_1" | "UNKNOWN"
             )
         });
-        self.lines
+        let labelled = self.lines.iter().zip(rendered).map(|(line, rendered)| {
+            let voice = line
+                .timestamp
+                .as_ref()
+                .and_then(|_| voice_of_line(line, &result.segments, voices_told_apart));
+            let spoken = rendered.split_once(']').map(|(_, text)| text.trim());
+            let (speaker, text) = match (voice, spoken) {
+                (Some(speaker), Some(text)) => (Some(speaker.to_string()), text),
+                _ => (None, rendered),
+            };
+            LabelledLine {
+                speaker,
+                source: line.source,
+                timestamp: line.timestamp.clone(),
+                start: line.start,
+                end: line.end,
+                text: text.to_string(),
+            }
+        });
+        join_open_sentences(labelled)
             .iter()
-            .zip(rendered)
-            .map(|(line, rendered)| {
-                let Some((_, text)) = rendered.split_once(']') else {
-                    return format!("{rendered}\n");
-                };
-                let Some(ts) = &line.timestamp else {
-                    return format!("{rendered}\n");
-                };
-                let Some(speaker) = voice_of_line(line, &result.segments, voices_told_apart) else {
-                    return format!("{rendered}\n");
-                };
-                format!(
-                    "[{} {ts}] [{}] {}\n",
-                    speaker,
-                    source_label(line.source),
-                    text.trim()
-                )
-            })
+            .map(LabelledLine::render)
             .collect()
     }
 }
@@ -594,11 +662,129 @@ mod tests {
         );
     }
 
+    /// The lines of a call after the labels, for lines of (source, start, end,
+    /// text). Both sides have one voice, unless `turns` says more.
+    fn labelled_call(
+        voice: &[(f64, f64, &str)],
+        system: &[(f64, f64, &str)],
+        turns: &[(&str, f64, f64)],
+    ) -> Vec<String> {
+        let (merged, sources) = merge_sources(timed(voice), timed(system));
+        let mut diarization = source_diarization();
+        diarization.segments = turns
+            .iter()
+            .map(|(speaker, start, end)| SpeakerSegment {
+                speaker: (*speaker).into(),
+                start: *start,
+                end: *end,
+            })
+            .collect();
+        let text = sources.apply_speakers(&merged.text, &diarization);
+        text.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn the_lines_of_one_sentence_become_one_line() {
+        let lines = labelled_call(
+            &[],
+            &[
+                (10.0, 12.0, "The garden opens"),
+                (12.2, 14.0, "in the spring, when"),
+                (14.1, 16.0, "the snow is gone."),
+                (16.2, 18.0, "Then we plant."),
+            ],
+            &[("SPEAKER_2", 9.0, 20.0)],
+        );
+        assert_eq!(
+            lines,
+            [
+                "[SPEAKER_2 0:10.0] [SYSTEM] The garden opens in the spring, when the snow is gone.",
+                "[SPEAKER_2 0:16.2] [SYSTEM] Then we plant."
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_are_not_joined_over_another_person_a_pause_or_a_limit() {
+        let count = |system: &[(f64, f64, &str)], turns: &[(&str, f64, f64)]| {
+            labelled_call(&[], system, turns).len()
+        };
+        let one = [("SPEAKER_2", 0.0, 90.0)];
+        // Another voice.
+        assert_eq!(
+            count(
+                &[
+                    (10.0, 12.0, "The garden opens"),
+                    (12.1, 14.0, "in the spring.")
+                ],
+                &[("SPEAKER_2", 9.0, 12.0), ("SPEAKER_3", 12.1, 15.0)]
+            ),
+            2
+        );
+        // No voice for one of them.
+        assert_eq!(
+            count(
+                &[
+                    (10.0, 12.0, "The garden opens"),
+                    (12.1, 14.0, "in the spring.")
+                ],
+                &[("SPEAKER_2", 9.0, 12.0)]
+            ),
+            2
+        );
+        // No voice for both of them, on a side with two people.
+        assert_eq!(
+            count(
+                &[
+                    (10.0, 12.0, "The garden opens"),
+                    (12.1, 14.0, "in the spring.")
+                ],
+                &[("SPEAKER_2", 1.0, 5.0), ("SPEAKER_3", 20.0, 25.0)]
+            ),
+            2
+        );
+        // A pause.
+        assert_eq!(
+            count(
+                &[
+                    (10.0, 12.0, "The garden opens"),
+                    (12.5, 14.0, "in the spring.")
+                ],
+                &one
+            ),
+            2
+        );
+        // More than 30 words, and more than 20 s.
+        let ten = "one two three four five six seven eight nine ten";
+        let lines: Vec<_> = (0..4)
+            .map(|n| (n as f64 * 3.0, n as f64 * 3.0 + 3.0, ten))
+            .collect();
+        assert_eq!(count(&lines, &one), 2);
+        let lines: Vec<_> = (0..4)
+            .map(|n| (n as f64 * 8.0, n as f64 * 8.0 + 8.0, "slow words"))
+            .collect();
+        assert_eq!(count(&lines, &one), 2);
+        // The other side speaks in between.
+        let lines = labelled_call(
+            &[(12.0, 12.4, "Yes.")],
+            &[
+                (10.0, 11.9, "The garden opens"),
+                (12.5, 14.0, "in the spring."),
+            ],
+            &[
+                ("SPEAKER_2", 9.0, 11.95),
+                ("SPEAKER_0", 11.95, 12.45),
+                ("SPEAKER_2", 12.45, 15.0),
+            ],
+        );
+        assert_eq!(lines.len(), 3);
+    }
+
     /// One person on the other side, whose lines have breaths and pauses.
     #[test]
     fn one_caller_never_gets_a_second_label() {
         let lines: Vec<(f64, f64, &str)> = (0..32)
-            .map(|n| (n as f64 * 5.0, n as f64 * 5.0 + 4.0, "the garden opens"))
+            .map(|n| (n as f64 * 5.0, n as f64 * 5.0 + 4.0, "The garden opens."))
             .collect();
         let (merged, sources) = merge_sources(timed(&[]), timed(&lines));
         let mut turns = Vec::new();
