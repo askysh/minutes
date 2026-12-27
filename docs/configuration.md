@@ -35,6 +35,7 @@ alternatives.
 [transcription]
 # cross_source_echo_suppression = true # Conservative mic echo cleanup for calls; false keeps all source lines.
 # lock_detected_language = true # false: each part of a meeting gets its own language, for calls that change language.
+# correct_own_name = true # false: "This is ..." at the start of a line keeps the name as it was said.
 engine = "auto"           # Apple Silicon release builds use Parakeet v3 when installed, otherwise Whisper
 # engine = "whisper"      # Keep Whisper explicitly on every platform
 # engine = "sherpa"       # Select the in-process Parakeet v3 engine explicitly
