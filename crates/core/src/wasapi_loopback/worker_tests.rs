@@ -1,3 +1,4 @@
+use super::super::timeline::LoopbackPacket;
 use super::*;
 use crate::streaming::AudioChunk;
 use crossbeam_channel::{bounded, unbounded, Receiver};
@@ -19,6 +20,8 @@ enum Answer {
     Slow(&'static str, Duration),
     /// Another device than the one to follow.
     StandIn(&'static str),
+    /// Hangs until another device appeared, and opens this one after that.
+    HangsBefore(&'static str),
     /// RPC_E_CHANGED_MODE on the thread that got this answer first, always.
     BadThread(&'static str),
 }
@@ -61,6 +64,12 @@ impl LoopbackSource for FakeSource {
         match answer {
             Answer::Slow(_, time) => std::thread::sleep(time),
             Answer::StandIn(_) => events.send(LoopbackEvent::StandsIn { stream }).unwrap(),
+            Answer::HangsBefore(_) if !self.appeared.load(Ordering::Relaxed) => {
+                while !self.appeared.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return Err(OpenError::Failed("it hung".into()));
+            }
             _ => {}
         }
         match answer {
@@ -69,6 +78,7 @@ impl LoopbackSource for FakeSource {
                 Err(OpenError::Failed(reason.into()))
             }
             Answer::Device(name)
+            | Answer::HangsBefore(name)
             | Answer::BadThread(name)
             | Answer::Slow(name, _)
             | Answer::StandIn(name) => {
@@ -404,4 +414,55 @@ fn another_device_does_not_wait_for_the_threads_that_hang() {
         let permit = role.limit.permit(now);
         assert_eq!(permit.is_some(), allowed, "{followed}");
     }
+}
+
+/// The whole way of a dead driver: a stream is lost, each call to open a new one hangs
+/// until no more threads may start, and then the device works again. It takes the real
+/// time of the waits, about 15 s.
+#[test]
+fn silence_goes_on_while_all_calls_hang_and_the_device_is_recorded_after_that() {
+    let answers = vec![
+        Answer::Device("Speakers"),
+        Answer::HangsBefore("Headphones"),
+    ];
+    let fixture = start(answers, MissingDevice::Refuse);
+    let capture = fixture.capture.unwrap();
+    fail_the_first_stream(&fixture.opened, 1);
+    let next_chunk = |index: &mut u64| {
+        let chunk = fixture.chunks.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(chunk.index, *index, "no chunk is missing");
+        *index += 1;
+        chunk
+    };
+
+    let mut index = 0;
+    let lost_at = Instant::now();
+    // The first call of each role worked, and four calls hang.
+    while fixture.attempts.load(Ordering::Relaxed) < 6 || index < 30 {
+        assert_eq!(next_chunk(&mut index).rms, 0.0);
+        assert!(lost_at.elapsed() < Duration::from_secs(30), "too few calls");
+    }
+    let covered = Duration::from_millis(100) * index as u32;
+    let elapsed = fixture.origin.elapsed();
+    assert!(elapsed < covered + Duration::from_secs(1), "{elapsed:?}");
+    assert!(!capture.is_lost());
+
+    fixture.appeared.store(true, Ordering::Relaxed);
+    let (stream, events) = fixture.opened.recv_timeout(PATIENCE).unwrap();
+    let mut heard = false;
+    let works_at = Instant::now();
+    while !heard {
+        assert!(works_at.elapsed() < PATIENCE, "the device is not recorded");
+        let captured_at = Instant::now();
+        let packet = LoopbackPacket {
+            captured_at,
+            received_at: captured_at,
+            sample_rate: 16_000,
+            samples: vec![0.5; 1_600],
+        };
+        let packet = LoopbackEvent::Packet { stream, packet };
+        events.send(packet).unwrap();
+        heard = next_chunk(&mut index).rms > 0.2;
+    }
+    assert_eq!(capture.device().as_deref(), Some("Headphones"));
 }
