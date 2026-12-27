@@ -2340,6 +2340,10 @@ fn remap_diarization_labels(
     let mut next_label = starting_label;
 
     let mut remap_label = |raw: &str| {
+        // An abstention is no person and keeps its name.
+        if raw == "UNKNOWN" {
+            return raw.to_string();
+        }
         label_map
             .entry(raw.to_string())
             .or_insert_with(|| {
@@ -2467,7 +2471,10 @@ fn merge_remote_diarization_into_stem_result(
         .collect();
 
     DiarizationResult {
-        num_speakers: present_labels.len(),
+        num_speakers: present_labels
+            .iter()
+            .filter(|label| *label != "UNKNOWN")
+            .count(),
         segments: merged,
         system_dominant_ratio: stem_result.system_dominant_ratio,
         voice_dominant_ratio: stem_result.voice_dominant_ratio,
@@ -2493,7 +2500,7 @@ fn meaningful_speaker_count_excluding(result: &DiarizationResult, ignored: &[&st
     let mut speaker_durations: std::collections::HashMap<&str, f64> =
         std::collections::HashMap::new();
     for segment in &result.segments {
-        if ignored.contains(&segment.speaker.as_str()) {
+        if segment.speaker == "UNKNOWN" || ignored.contains(&segment.speaker.as_str()) {
             continue;
         }
 
@@ -6394,6 +6401,43 @@ mod tests {
         assert_eq!(result.num_speakers, 1);
         assert_eq!(result.segments.len(), 1);
         assert_eq!(result.segments[0].speaker, "SPEAKER_1");
+    }
+
+    #[test]
+    fn an_abstention_of_the_system_stem_does_not_become_a_speaker() {
+        let turns = |turns: &[(&str, f64, f64)]| DiarizationResult {
+            segments: turns
+                .iter()
+                .map(|(speaker, start, end)| SpeakerSegment {
+                    speaker: (*speaker).into(),
+                    start: *start,
+                    end: *end,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let remote = remap_diarization_labels(
+            &turns(&[
+                ("SPEAKER_1", 0.0, 4.0),
+                ("UNKNOWN", 4.0, 7.0),
+                ("SPEAKER_2", 7.0, 9.0),
+            ]),
+            2,
+        );
+        let labels: Vec<_> = remote.segments.iter().map(|s| s.speaker.as_str()).collect();
+        assert_eq!(labels, ["SPEAKER_2", "UNKNOWN", "SPEAKER_3"]);
+        assert_eq!(remote.num_speakers, 2);
+
+        let merged = merge_remote_diarization_into_stem_result(
+            &turns(&[("SPEAKER_1", 0.0, 9.0), ("SPEAKER_0", 9.0, 12.0)]),
+            &remote,
+        );
+        assert_eq!(merged.num_speakers, 3, "the local speaker and two others");
+
+        // Only abstentions: nobody was told apart.
+        let nobody = remap_diarization_labels(&turns(&[("UNKNOWN", 0.0, 9.0)]), 2);
+        assert!(!has_meaningful_remote_structure(&nobody));
+        assert!(!has_meaningful_system_stem_labels(&nobody));
     }
 
     #[test]
