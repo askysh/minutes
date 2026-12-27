@@ -17,12 +17,16 @@
 //! pieces in which the audio arrives. A span from one cut to another gets the same groups
 //! when it is planned alone. The tests check both.
 //!
+//! What a recording knows until a restart is final. [`KeptPlan`] holds it, and the final
+//! pass goes on from there when the audio before that place is the same.
+//!
 //! The chunks follow the rules that the whole-source pass had before: speech gets 200 ms on
 //! each side, a pause under 800 ms does not end a chunk of up to 30 s, and speech with no
 //! pause is split at 45 s.
 
-use crate::decode_groups::{DecodeGroup, DecodePlan, WHISPER_GROUP_TARGET_SAMPLES};
+use crate::decode_groups::{DecodeGroup, DecodePlan, KnownGroups, WHISPER_GROUP_TARGET_SAMPLES};
 use crate::transcribe::{VAD_CLOSE_PAUSE_SAMPLES, VAD_MAX_CHUNK_SAMPLES};
+use crate::transcript_checkpoint::{Hearing, KeptPlan, PcmDigest, PlannedSpan};
 
 const RATE: usize = 16_000;
 
@@ -183,18 +187,10 @@ fn read_run(heard: Heard, ranges: &[(usize, usize)]) -> Run {
     run
 }
 
-/// The groups that are known until now.
+/// The groups that are known until now. The next run starts at `known.at`.
 #[derive(Debug, Default)]
 struct Progress {
-    /// Where the next run starts.
-    at: usize,
-    open_group: Option<DecodeGroup>,
-    groups: Vec<DecodeGroup>,
-    /// One for each group.
-    cuts: Vec<usize>,
-    /// Places in silence, with no open group, where a span may start.
-    rests: Vec<usize>,
-    chunks: usize,
+    known: KnownGroups,
     /// The next look at the present run finds nothing new before it has this length.
     look_at: usize,
 }
@@ -203,16 +199,16 @@ impl Progress {
     /// Starts the next run at `at`.
     fn restart(&mut self, at: usize, open_group: Option<DecodeGroup>, target: usize) {
         let size = open_group.as_ref().map_or(0, DecodeGroup::audio_samples);
-        self.at = at;
+        self.known.at = at;
         self.look_at = target.saturating_sub(size).max(LOOK_EVERY);
-        self.open_group = open_group;
+        self.known.open_group = open_group;
     }
 
     /// Takes what a run says, up to the place where the next run starts. When there is no
     /// such place yet, the run must hear more audio first.
     fn take(&mut self, run: Run, heard: Heard, target: usize) {
-        let mut group = self.open_group.clone();
-        let mut chunks = self.chunks;
+        let mut group = self.known.open_group.clone();
+        let mut chunks = self.known.chunks;
         let mut cut = heard.start;
         let open = run.open.map(|chunk| Closed { chunk, restart: 0 });
         let closed = run.closed.len();
@@ -220,9 +216,9 @@ impl Progress {
             let is_open = index == closed;
             if let Some(full) = group.take_if(|group| group.audio_samples_with(next.chunk) > target)
             {
-                self.groups.push(full);
-                self.cuts.push(cut);
-                self.chunks = chunks;
+                self.known.groups.push(full);
+                self.known.cuts.push(cut);
+                self.known.chunks = chunks;
                 self.restart(cut, None, target);
                 return;
             }
@@ -241,7 +237,7 @@ impl Progress {
             chunks += 1;
             cut = next.restart;
             if cut >= heard.start + LONG_RUN && cut < heard.end {
-                self.chunks = chunks;
+                self.known.chunks = chunks;
                 self.restart(cut, group, target);
                 return;
             }
@@ -249,18 +245,18 @@ impl Progress {
         if run.silent {
             let rest = cut + LONG_RUN - LEAD_IN;
             if group.is_none() {
-                self.rests.push(rest);
+                self.known.rests.push(rest);
             }
-            self.chunks = chunks;
+            self.known.chunks = chunks;
             self.restart(rest, group, target);
             return;
         }
         if heard.complete {
             if let Some(group) = group {
-                self.groups.push(group);
-                self.cuts.push(heard.end);
+                self.known.groups.push(group);
+                self.known.cuts.push(heard.end);
             }
-            self.chunks = chunks;
+            self.known.chunks = chunks;
             self.restart(heard.end, None, target);
             return;
         }
@@ -282,18 +278,18 @@ impl Progress {
         complete: bool,
         target: usize,
     ) -> Result<(), String> {
-        let first = self.at;
+        let first = self.known.at;
         let end = first + audio.len();
-        while self.at < end {
-            let rest = &audio[self.at - first..];
+        while self.known.at < end {
+            let rest = &audio[self.known.at - first..];
             if rest.len() < self.look_at && !complete {
                 break;
             }
             let window = self.look_at.max(LONG_RUN) + LOOK_EVERY;
             let part = &rest[..rest.len().min(window)];
             let heard = Heard {
-                start: self.at,
-                end: self.at + part.len(),
+                start: self.known.at,
+                end: self.known.at + part.len(),
                 complete: complete && part.len() == rest.len(),
             };
             let ranges: Vec<_> = detector
@@ -313,24 +309,20 @@ pub(crate) fn plan_complete(
     samples: &[f32],
     target: usize,
 ) -> Result<DecodePlan, String> {
-    let mut progress = Progress::default();
-    progress.advance(detector, samples, true, target)?;
-    Ok(DecodePlan::from_planned(
-        progress.groups,
-        progress.cuts,
-        progress.rests,
-        progress.chunks,
-        samples.len(),
-    ))
+    plan_from(KnownGroups::default(), detector, samples, target)
 }
 
-/// A part of a source that no later audio can change.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlannedSpan {
-    /// Samples `[start, end)` of the source.
-    pub range: std::ops::Range<u64>,
-    /// `false` when nobody speaks in it. There is nothing to transcribe then.
-    pub has_speech: bool,
+/// The plan for complete audio whose first groups are known.
+pub(crate) fn plan_from(
+    known: KnownGroups,
+    detector: &mut impl SpeechDetector,
+    samples: &[f32],
+    target: usize,
+) -> Result<DecodePlan, String> {
+    let rest = &samples[known.at..];
+    let mut progress = Progress { known, look_at: 0 };
+    progress.advance(detector, rest, true, target)?;
+    Ok(DecodePlan::from_planned(progress.known, samples.len()))
 }
 
 /// Plans a source that still grows. It keeps only the audio of the present run.
@@ -338,10 +330,14 @@ pub(crate) struct GrowingPlan<D> {
     detector: D,
     target: usize,
     progress: Progress,
-    /// The audio from `progress.at`.
+    /// The audio from `progress.known.at`.
     audio: Vec<f32>,
-    /// The end of the last span.
+    /// All audio before `audio`.
+    planned: PcmDigest,
+    /// The end of the last span, and how many cuts and rests are before it.
     given: usize,
+    given_cuts: usize,
+    given_rests: usize,
 }
 
 impl<D: SpeechDetector> GrowingPlan<D> {
@@ -351,22 +347,32 @@ impl<D: SpeechDetector> GrowingPlan<D> {
             target,
             progress: Progress::default(),
             audio: Vec::new(),
+            planned: PcmDigest::default(),
             given: 0,
+            given_cuts: 0,
+            given_rests: 0,
         }
     }
 
     pub(crate) fn push(&mut self, samples: &[f32]) -> Result<Vec<PlannedSpan>, String> {
         self.audio.extend_from_slice(samples);
-        let at = self.progress.at;
+        let at = self.progress.known.at;
         self.progress
             .advance(&mut self.detector, &self.audio, false, self.target)?;
-        self.audio.drain(..self.progress.at - at);
+        let KnownGroups {
+            at: next,
+            cuts,
+            rests,
+            ..
+        } = &self.progress.known;
+        self.planned.update(&self.audio[..next - at]);
+        self.audio.drain(..next - at);
 
         // One group ends at each cut, and a rest has silence before it.
-        let cuts = self.progress.cuts.drain(..).map(|cut| (cut, true));
-        let rests = self.progress.rests.drain(..).map(|rest| (rest, false));
-        self.progress.groups.clear();
-        let mut ends: Vec<_> = cuts.chain(rests).collect();
+        let new_cuts = cuts[self.given_cuts..].iter().map(|&cut| (cut, true));
+        let new_rests = rests[self.given_rests..].iter().map(|&rest| (rest, false));
+        let mut ends: Vec<_> = new_cuts.chain(new_rests).collect();
+        (self.given_cuts, self.given_rests) = (cuts.len(), rests.len());
         ends.sort_unstable();
         let mut spans = Vec::new();
         for (end, has_speech) in ends {
@@ -380,6 +386,129 @@ impl<D: SpeechDetector> GrowingPlan<D> {
         }
         Ok(spans)
     }
+
+    fn chunks(&self) -> usize {
+        self.progress.known.chunks
+    }
+}
+
+/// Plans a source that still grows in each way in which the final pass can still hear it.
+///
+/// Only the end of a recording says whether it is quiet, and whether Silero hears speech in
+/// it at all ([`Hearing`]). So a plan for each possible answer grows, until the audio says
+/// that the final pass will not need it.
+pub(crate) struct GrowingSource<D> {
+    plans: Vec<(Hearing, GrowingPlan<D>)>,
+    peak: f32,
+}
+
+impl<D: SpeechDetector> GrowingSource<D> {
+    /// `detector` gives a detector that hears in this way.
+    pub(crate) fn new(
+        mut detector: impl FnMut(Hearing) -> Result<D, String>,
+        target: usize,
+    ) -> Result<Self, String> {
+        let plan = |hearing| Ok((hearing, GrowingPlan::new(detector(hearing)?, target)));
+        Ok(Self {
+            plans: Hearing::ALL
+                .into_iter()
+                .map(plan)
+                .collect::<Result<_, String>>()?,
+            peak: 0.0,
+        })
+    }
+
+    /// The spans are those of [`Hearing::Normal`]. In a quiet source, or with speech that
+    /// only the second try hears, the final pass takes none.
+    pub(crate) fn push(&mut self, samples: &[f32]) -> Result<Vec<PlannedSpan>, String> {
+        self.peak = peak(samples).max(self.peak);
+        let quiet = is_quiet(self.peak);
+        let mut enough_speech = Vec::new();
+        let mut spans = Ok(Vec::new());
+        self.plans.retain_mut(|(hearing, plan)| {
+            if (hearing.is_quiet() && !quiet) || enough_speech.contains(hearing) {
+                return false;
+            }
+            let new = plan.push(samples);
+            if plan.chunks() >= ENOUGH_CHUNKS {
+                enough_speech.extend(hearing.second_try());
+            }
+            match (hearing, new) {
+                (Hearing::Normal, new) => {
+                    spans = new;
+                    true
+                }
+                (_, new) => new.is_ok(),
+            }
+        });
+        spans
+    }
+
+    /// What is known now, for the final pass.
+    pub(crate) fn kept(&self) -> impl Iterator<Item = (Hearing, KnownGroups, String)> + '_ {
+        self.plans.iter().map(|(hearing, plan)| {
+            let known = plan.progress.known.clone();
+            (*hearing, known, plan.planned.clone().finish())
+        })
+    }
+}
+
+/// The plan of a whole source. `samples` are as recorded, before a quiet source is made
+/// louder. `kept` are the plans of its recording, made by this planner.
+pub(crate) fn plan_source<D: SpeechDetector>(
+    mut detector: impl FnMut(Hearing) -> Result<D, String>,
+    samples: &[f32],
+    kept: &[&KeptPlan],
+    target: usize,
+) -> Result<DecodePlan, String> {
+    let first = if is_quiet(peak(samples)) {
+        Hearing::Quiet
+    } else {
+        Hearing::Normal
+    };
+    let mut plan_with = |hearing| {
+        let mut detector = detector(hearing)?;
+        let known = kept
+            .iter()
+            .find_map(|plan| plan.known_groups(hearing, samples));
+        tracing::info!(
+            ?hearing,
+            known_secs = known.map_or(0, |known| known.at / RATE),
+            secs = samples.len() / RATE,
+            "planning a source with Silero"
+        );
+        let Some(known) = known else {
+            return plan_complete(&mut detector, samples, target);
+        };
+        let plan = plan_from(known.clone(), &mut detector, samples, target)?;
+        // A wrong plan would lose words with no error, so the tests and each developer
+        // build check it.
+        #[cfg(debug_assertions)]
+        assert_eq!(plan, plan_complete(&mut detector, samples, target)?);
+        Ok::<_, String>(plan)
+    };
+    let plan = plan_with(first)?;
+    if plan.chunk_count() >= ENOUGH_CHUNKS {
+        return Ok(plan);
+    }
+    let second = first
+        .second_try()
+        .map_or(Ok(None), |hearing| plan_with(hearing).map(Some))?;
+    Ok(second
+        .filter(|second| second.chunk_count() > plan.chunk_count())
+        .unwrap_or(plan))
+}
+
+/// With fewer chunks, the source is heard again with the low threshold.
+const ENOUGH_CHUNKS: usize = 1;
+
+fn peak(samples: &[f32]) -> f32 {
+    samples.iter().map(|s| s.abs()).fold(0.0, f32::max)
+}
+
+/// Whether the loader makes a source with this peak louder.
+fn is_quiet(peak: f32) -> bool {
+    peak < crate::audio_budget::QUIET_THRESHOLD
 }
 
 #[cfg(test)]

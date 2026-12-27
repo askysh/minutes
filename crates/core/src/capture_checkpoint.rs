@@ -4,11 +4,12 @@ use crate::config::Config;
 use crate::decode_groups::DecodePlan;
 use crate::stem_tail::StemTail;
 use crate::transcript_checkpoint::{
-    self, CheckpointSource, CheckpointSpan, PlannedSpan, SpanPlanner, TranscriptCheckpoint,
+    self, CheckpointSource, CheckpointSpan, KeptPlan, PlannedSpan, SpanPlanner,
+    TranscriptCheckpoint,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const RATE: usize = 16_000;
@@ -21,6 +22,8 @@ const POLL: Duration = Duration::from_millis(100);
 // starts there gets the same chunks and groups as the whole-stem pass.
 const WINDOW: usize = crate::transcribe::VAD_WINDOW_SAMPLES;
 const SEARCH_BEFORE_TARGET: usize = 15 * RATE;
+/// The plans for the final pass are published again after this much new audio.
+const PLANS_EVERY: u64 = 10 * RATE as u64;
 // Two sources share one decoder, so a total RTF above 0.5 cannot keep up.
 // A single span may be slow (whisper temperature fallback on a hard chunk).
 // Judge the total after a few spans; stop at once only when one span is
@@ -37,6 +40,9 @@ struct Counts {
     offered: AtomicUsize,
 }
 
+/// The newest plans of the voice stem and of the system stem.
+type Plans = Arc<Mutex<[Vec<KeptPlan>; 2]>>;
+
 struct Work {
     samples: Vec<f32>,
     start: u64,
@@ -47,6 +53,7 @@ struct Work {
 pub struct CaptureCheckpoint {
     stop: Arc<AtomicBool>,
     completed: mpsc::Receiver<CheckpointSpan>,
+    plans: Plans,
     counts: Arc<Counts>,
     stop_log: Option<mpsc::SyncSender<serde_json::Value>>,
 }
@@ -158,6 +165,8 @@ impl CaptureCheckpoint {
         ];
         let feeder_stop = stop.clone();
         let feeder_counts = counts.clone();
+        let plans = Plans::default();
+        let feeder_plans = plans.clone();
         if std::thread::Builder::new()
             .name("call-checkpoint-stems".into())
             .spawn(move || {
@@ -167,6 +176,7 @@ impl CaptureCheckpoint {
                     span_samples,
                     cutter,
                     send,
+                    feeder_plans,
                     feeder_stop,
                     feeder_counts,
                 );
@@ -179,13 +189,15 @@ impl CaptureCheckpoint {
         Some(Self {
             stop,
             completed,
+            plans,
             counts,
             stop_log,
         })
     }
 
     /// Take only spans already published. In-flight and queued spans are left
-    /// to final processing. No mutex, file scan, wait, or thread join here.
+    /// to final processing. No file scan, wait, or thread join here: when the
+    /// reader holds the plans at this moment, the final pass plans again.
     pub fn finish(self) -> TranscriptCheckpoint {
         self.stop.store(true, Ordering::Release);
         let spans: Vec<_> = self.completed.try_iter().collect();
@@ -204,8 +216,10 @@ impl CaptureCheckpoint {
                 "covered_secs": spans.iter().map(|s| (s.end_sample - s.start_sample) as f64 / RATE as f64).sum::<f64>(),
             }));
         }
+        let plans = self.plans.try_lock();
         TranscriptCheckpoint {
             spans,
+            plans: plans.map(|plans| plans.concat()).unwrap_or_default(),
             ..Default::default()
         }
     }
@@ -332,33 +346,65 @@ struct Source {
     planner: Option<SpanPlanner>,
     /// The spans that the planner gave and that are still in `pending`.
     planned: Vec<PlannedSpan>,
+    /// The samples that were read, and how many of them when the plans were published.
+    received: u64,
+    published: u64,
 }
 
 impl Source {
+    /// Gives new samples to the planner. Returns `false` when it cannot go on.
+    fn plan(&mut self, samples: &[f32], published: &Mutex<[Vec<KeptPlan>; 2]>) -> bool {
+        let Some(planner) = self.planner.as_mut() else {
+            return true;
+        };
+        match planner.push(self.received, samples) {
+            Ok(spans) => self.planned.extend(spans),
+            Err(error) => {
+                tracing::warn!(source = ?self.role, %error,
+                    "cannot plan more spans; the rest is transcribed after Stop");
+                return false;
+            }
+        }
+        self.received += samples.len() as u64;
+        if self.received >= self.published + PLANS_EVERY {
+            self.published = self.received;
+            let plans = planner.kept_plans(self.role);
+            let stem = usize::from(self.role == CheckpointSource::System);
+            published.lock().unwrap_or_else(|e| e.into_inner())[stem] = plans;
+        }
+        true
+    }
+
     /// The length of the next piece to take from `pending`, and whether it has
     /// speech to decode.
     fn next_cut(&mut self, span: usize, cutter: &Cutter) -> Option<(usize, bool)> {
-        let Cutter::Energy(group_target) = *cutter else {
-            let (length, has_speech) = next_piece(&self.planned, span)?;
-            let end = self.start + length as u64;
-            self.planned.retain(|piece| piece.range.end > end);
-            return Some((length, has_speech));
-        };
-        // The pause search reads up to 1.5 spans. Repeat it once a second at
-        // most, not on every poll.
-        if self.pending.len() < span || self.pending.len() < self.checked_len + RATE {
-            return None;
+        match *cutter {
+            #[cfg(feature = "whisper")]
+            Cutter::Silero(_) => {
+                let (length, has_speech) = next_piece(&self.planned, span)?;
+                let end = self.start + length as u64;
+                self.planned.retain(|piece| piece.range.end > end);
+                Some((length, has_speech))
+            }
+            Cutter::Energy(group_target) => {
+                // The pause search reads up to 1.5 spans. Repeat it once a second at
+                // most, not on every poll.
+                if self.pending.len() < span || self.pending.len() < self.checked_len + RATE {
+                    return None;
+                }
+                self.checked_len = self.pending.len();
+                let cut = span_cut(&self.pending, span, group_target)?;
+                self.checked_len = 0;
+                Some((cut, true))
+            }
         }
-        self.checked_len = self.pending.len();
-        let cut = span_cut(&self.pending, span, group_target)?;
-        self.checked_len = 0;
-        Some((cut, true))
     }
 }
 
 /// How the final pass will plan, so the spans get the same cuts.
 enum Cutter {
     /// With Silero. The settings are for the planner of each source.
+    #[cfg(feature = "whisper")]
     Silero(Box<Config>),
     /// With energy and this group target.
     Energy(usize),
@@ -375,6 +421,7 @@ impl Cutter {
 
     fn planner(&self) -> Option<SpanPlanner> {
         match self {
+            #[cfg(feature = "whisper")]
             Self::Silero(config) => Some(SpanPlanner::new(config)),
             Self::Energy(_) => None,
         }
@@ -384,6 +431,7 @@ impl Cutter {
 /// The end of the next piece in `planned`, and whether anybody speaks in it.
 /// Spans are joined until the piece is near `span` long. Long silence
 /// after a cut is a piece of its own, so it is not decoded.
+#[cfg(any(feature = "whisper", test))]
 fn next_piece(planned: &[PlannedSpan], span: usize) -> Option<(usize, bool)> {
     let start = planned.first()?.range.start;
     let length = |piece: &PlannedSpan| (piece.range.end - start) as usize;
@@ -403,6 +451,7 @@ fn feed(
     span: usize,
     cutter: Cutter,
     send: mpsc::SyncSender<Work>,
+    plans: Plans,
     stop: Arc<AtomicBool>,
     counts: Arc<Counts>,
 ) {
@@ -419,6 +468,8 @@ fn feed(
             checked_len: 0,
             planner: cutter.planner(),
             planned: Vec::new(),
+            received: 0,
+            published: 0,
         })
         .collect::<Vec<_>>();
     while !stop.load(Ordering::Acquire) {
@@ -441,14 +492,11 @@ fn feed(
                 }
             };
             source.peak = samples.iter().map(|s| s.abs()).fold(source.peak, f32::max);
-            if let Some(planner) = source.planner.as_mut() {
-                source.planned.extend(planner.push(&samples));
+            if !source.plan(&samples, &plans) {
+                return;
             }
             source.pending.extend(samples);
-            loop {
-                let Some((cut, has_speech)) = source.next_cut(span, &cutter) else {
-                    break;
-                };
+            while let Some((cut, has_speech)) = source.next_cut(span, &cutter) {
                 let rest = source.pending.split_off(cut);
                 let samples = std::mem::replace(&mut source.pending, rest);
                 let start = source.start;

@@ -123,7 +123,7 @@ pub(crate) fn strategy_id(group_target: usize) -> String {
 }
 
 /// Adjacent VAD chunks that are decoded in one call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DecodeGroup {
     /// VAD chunks `[start, end)`, in samples of the planned audio, in order.
     pub chunks: Vec<(usize, usize)>,
@@ -164,6 +164,47 @@ impl DecodeGroup {
                 .map(|&(start, end)| (start + by, end + by))
                 .collect(),
         }
+    }
+}
+
+/// The groups of a source that no later audio can change, and how to go on from there.
+/// All positions are samples of the source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct KnownGroups {
+    /// The next chunk is found from here on.
+    pub(crate) at: usize,
+    /// A group that can still get more chunks.
+    pub(crate) open_group: Option<DecodeGroup>,
+    pub(crate) groups: Vec<DecodeGroup>,
+    /// One for each group.
+    pub(crate) cuts: Vec<usize>,
+    /// Places in silence, with no open group, where a span may start.
+    pub(crate) rests: Vec<usize>,
+    /// The chunks in `groups` and in `open_group`.
+    pub(crate) chunks: usize,
+}
+
+#[cfg(any(feature = "whisper", test))]
+impl KnownGroups {
+    /// Whether these can be the groups of the first `len` samples of a source. They can
+    /// come from a file.
+    pub(crate) fn fit(&self, len: usize) -> bool {
+        let groups = || self.groups.iter().chain(&self.open_group);
+        let mut end = 0;
+        let chunks_follow = groups().flat_map(|group| &group.chunks).all(|&(from, to)| {
+            let follows = end <= from && from < to;
+            end = to;
+            follows
+        });
+        let mut places = self.cuts.iter().chain(&self.rests);
+        self.at <= len
+            && end <= self.at
+            && chunks_follow
+            && groups().all(|group| !group.chunks.is_empty())
+            && groups().map(|group| group.chunks.len()).sum::<usize>() == self.chunks
+            && self.cuts.len() == self.groups.len()
+            && self.cuts.is_sorted()
+            && places.all(|&place| place <= self.at)
     }
 }
 
@@ -261,19 +302,24 @@ impl DecodePlan {
 
     /// The plan for complete audio with groups and cuts that a planner made
     /// itself. There is one cut for each group.
-    pub(crate) fn from_planned(
-        groups: Vec<DecodeGroup>,
-        mut cuts: Vec<usize>,
-        rests: Vec<usize>,
-        chunk_count: usize,
-        len: usize,
-    ) -> Self {
+    #[cfg(any(feature = "whisper", test))]
+    pub(crate) fn from_planned(known: KnownGroups, len: usize) -> Self {
+        let KnownGroups {
+            groups,
+            mut cuts,
+            mut rests,
+            chunks,
+            ..
+        } = known;
+        // No span starts in the silence at the end.
+        let last = groups.last().map_or(0, DecodeGroup::start);
+        rests.retain(|&rest| rest <= last);
         debug_assert_eq!(groups.len(), cuts.len());
         if groups.is_empty() {
             cuts.push(len);
         }
         Self {
-            chunk_count,
+            chunk_count: chunks,
             finished: groups.len(),
             groups,
             cuts,

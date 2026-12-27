@@ -7,6 +7,9 @@ pub use openai_compatible::{
 
 use crate::config::Config;
 use crate::error::TranscribeError;
+#[cfg(feature = "whisper")]
+use crate::transcript_checkpoint::Hearing;
+use crate::transcript_checkpoint::KeptPlan;
 #[cfg(test)]
 use crate::transcription_coordinator::{
     collapse_noise_markers, dedup_interleaved, dedup_segments, strip_foreign_script,
@@ -1717,12 +1720,25 @@ fn transcribe_meeting_with_hints_inner(
     config: &Config,
     hints: &DecodeHints,
 ) -> Result<TranscribeResult, TranscribeError> {
+    // Remote chunking preserves the complete source clock and exact segments.
+    // Never run VAD rotation or its whole-file fallback on uploaded audio.
     if effective_batch_engine(config) == "openai-compatible" {
         return transcribe_dispatch(audio_path, config, hints);
     }
-    let samples =
-        load_audio_samples_with_format(audio_path, hints.audio_format_extension(), config)?;
-    transcribe_meeting_samples(audio_path, &samples, config, hints)
+    let mut samples = load_audio_as_recorded(audio_path, hints.audio_format_extension(), config)?;
+    if sherpa_uses_native_vad(config) {
+        let audio_duration_secs = samples.len() as f64 / 16000.0;
+        tracing::info!(
+            engine = %config.transcription.engine,
+            audio_secs = format!("{:.1}", audio_duration_secs),
+            "sherpa meeting transcription using native Silero VAD segmentation"
+        );
+        return transcribe_dispatch(audio_path, config, hints);
+    }
+
+    let (plan, vad_source) = plan_meeting_decode_chunks(&samples, config, &[]);
+    crate::audio_budget::normalize_in_place(&mut samples);
+    transcribe_meeting_samples_with_plan(audio_path, &samples, config, hints, plan, vad_source)
 }
 
 /// With fewer VAD chunks, the meeting path transcribes the whole file in one
@@ -1766,36 +1782,8 @@ pub(crate) fn transcribe_without_plan(
     transcribe_dispatch(audio_path, config, hints)
 }
 
-/// The meeting path after decode. `samples` are `audio_path`'s canonical
+/// The meeting path after the plan. `samples` are `audio_path`'s canonical
 /// 16 kHz mono samples; the whole-file fallbacks still read `audio_path`.
-pub(crate) fn transcribe_meeting_samples(
-    audio_path: &Path,
-    samples: &[f32],
-    config: &Config,
-    hints: &DecodeHints,
-) -> Result<TranscribeResult, TranscribeError> {
-    // Remote chunking preserves the complete source clock and exact segments.
-    // Never run VAD rotation or its whole-file fallback on uploaded audio.
-    if effective_batch_engine(config) == "openai-compatible" {
-        return openai_compatible::transcribe(audio_path, config, hints);
-    }
-
-    if sherpa_uses_native_vad(config) {
-        let audio_duration_secs = samples.len() as f64 / 16000.0;
-        tracing::info!(
-            engine = %config.transcription.engine,
-            audio_secs = format!("{:.1}", audio_duration_secs),
-            "sherpa meeting transcription using native Silero VAD segmentation"
-        );
-        return transcribe_dispatch(audio_path, config, hints);
-    }
-
-    let (plan, vad_source) = plan_meeting_decode_chunks(samples, config);
-    transcribe_meeting_samples_with_plan(audio_path, samples, config, hints, plan, vad_source)
-}
-
-/// Same as [`transcribe_meeting_samples`], reusing a pre-computed decode plan
-/// (avoids running Silero VAD twice when called as fallback from checkpointing).
 pub(crate) fn transcribe_meeting_samples_with_plan(
     audio_path: &Path,
     samples: &[f32],
@@ -2219,7 +2207,14 @@ pub(crate) struct Silero {
     context: whisper_rs::WhisperVadContext,
     /// Another speech threshold than the default (0.5).
     threshold: Option<f32>,
+    /// Makes the audio louder first.
+    gain: Option<f32>,
 }
+
+/// What Silero gets of a source that the loader makes louder after Stop. The loader
+/// brings the loudest sample, which is under 0.1, to 0.5.
+#[cfg(feature = "whisper")]
+const SILERO_QUIET_GAIN: f32 = 10.0;
 
 #[cfg(feature = "whisper")]
 impl Silero {
@@ -2236,6 +2231,18 @@ impl Silero {
         Ok(Self {
             context,
             threshold: None,
+            gain: None,
+        })
+    }
+
+    fn hearing(vad_path: &Path, hearing: Hearing) -> Result<Self, String> {
+        Ok(Self {
+            threshold: hearing
+                .second_try()
+                .is_none()
+                .then_some(SILERO_LOW_THRESHOLD),
+            gain: hearing.is_quiet().then_some(SILERO_QUIET_GAIN),
+            ..Self::load(vad_path)?
         })
     }
 
@@ -2260,7 +2267,13 @@ impl Silero {
 impl crate::silero_plan::SpeechDetector for Silero {
     fn speech(&mut self, samples: &[f32]) -> Result<Vec<(usize, usize)>, String> {
         let to_sample = |cs: i64| (cs.max(0) as usize * 160).min(samples.len());
-        let stretches = self.stretches(samples)?;
+        let stretches = match self.gain {
+            Some(gain) => {
+                let louder: Vec<f32> = samples.iter().map(|sample| sample * gain).collect();
+                self.stretches(&louder)?
+            }
+            None => self.stretches(samples)?,
+        };
         Ok(stretches
             .into_iter()
             .map(|(start, end)| (to_sample(start), to_sample(end)))
@@ -2307,25 +2320,66 @@ fn silero_speech_gate(
     Ok(crate::speech_gate::gate(samples, &ranges))
 }
 
-/// The plan of complete meeting audio from Silero speech, or from the low
-/// threshold when the default one hears nothing in all of it.
+/// Plans the groups of a meeting with one Silero model.
 #[cfg(feature = "whisper")]
-fn plan_with_silero(
-    vad_path: &Path,
-    samples: &[f32],
+pub(crate) struct SileroPlanner {
+    path: PathBuf,
     target: usize,
-) -> Result<crate::decode_groups::DecodePlan, String> {
-    let mut silero = Silero::load(vad_path)?;
-    let plan = crate::silero_plan::plan_complete(&mut silero, samples, target)?;
-    if !plan.groups().is_empty() {
-        return Ok(plan);
+    /// All that the groups depend on, beside the audio.
+    pub(crate) id: String,
+}
+
+#[cfg(feature = "whisper")]
+impl SileroPlanner {
+    pub(crate) fn load(vad_path: &Path, config: &Config) -> Result<Self, String> {
+        use sha2::{Digest, Sha256};
+        let model = std::fs::read(vad_path).map_err(|error| format!("read VAD model: {error}"))?;
+        let target = meeting_group_target(config);
+        Ok(Self {
+            path: vad_path.to_path_buf(),
+            target,
+            id: format!(
+                "{SILERO_PLAN};target={target};core={};model={:x}",
+                env!("CARGO_PKG_VERSION"),
+                Sha256::digest(&model),
+            ),
+        })
     }
-    silero.threshold = Some(SILERO_LOW_THRESHOLD);
-    let plan = crate::silero_plan::plan_complete(&mut silero, samples, target)?;
-    if !plan.groups().is_empty() {
-        log_low_threshold(plan.chunk_count());
+
+    /// The plan of a source while it is recorded.
+    pub(crate) fn growing_source(
+        &self,
+    ) -> Result<crate::silero_plan::GrowingSource<Silero>, String> {
+        crate::silero_plan::GrowingSource::new(
+            |hearing| Silero::hearing(&self.path, hearing),
+            self.target,
+        )
     }
-    Ok(plan)
+
+    /// The plan of a whole source, as recorded.
+    fn source(
+        &self,
+        samples: &[f32],
+        kept: &[&KeptPlan],
+    ) -> Result<crate::decode_groups::DecodePlan, String> {
+        let own: Vec<_> = kept
+            .iter()
+            .copied()
+            .filter(|plan| plan.planner == self.id)
+            .collect();
+        crate::silero_plan::plan_source(
+            |hearing| Silero::hearing(&self.path, hearing),
+            samples,
+            &own,
+            self.target,
+        )
+    }
+
+    /// The plan of a span that a [`Self::growing_source`] gave, alone.
+    fn span(&self, samples: &[f32]) -> Result<crate::decode_groups::DecodePlan, String> {
+        let mut silero = Silero::hearing(&self.path, Hearing::Normal)?;
+        crate::silero_plan::plan_complete(&mut silero, samples, self.target)
+    }
 }
 
 /// The Silero model of the meeting plan, when that is how `config` plans.
@@ -2344,26 +2398,58 @@ pub(crate) const SILERO_PLAN: &str = "silero-restarts-v1";
 /// a Silero VAD model is installed, use Silero to find speech chunks so quiet
 /// speakers are not dropped by the 4x RMS energy gate while preserving
 /// Whisper's per-group KV-cache rotation.
+///
+/// `samples` are the whole source as recorded, before a quiet one is made louder.
+/// `kept` are the plans of its recording.
 pub(crate) fn plan_meeting_decode_chunks(
+    samples: &[f32],
+    config: &Config,
+    kept: &[&KeptPlan],
+) -> (crate::decode_groups::DecodePlan, &'static str) {
+    #[cfg(feature = "whisper")]
+    if let Some(plan) = plan_with_silero(config, |silero| silero.source(samples, kept)) {
+        return (plan, SILERO_PLAN);
+    }
+    let _ = kept;
+    plan_with_energy(samples, config)
+}
+
+/// The decode plan of one span of a source, as [`plan_meeting_decode_chunks`] gives it
+/// for that part of the source.
+pub(crate) fn plan_meeting_span(
+    samples: &[f32],
+    config: &Config,
+) -> (crate::decode_groups::DecodePlan, &'static str) {
+    #[cfg(feature = "whisper")]
+    if let Some(plan) = plan_with_silero(config, |silero| silero.span(samples)) {
+        return (plan, SILERO_PLAN);
+    }
+    plan_with_energy(samples, config)
+}
+
+#[cfg(feature = "whisper")]
+fn plan_with_silero(
+    config: &Config,
+    plan: impl FnOnce(&SileroPlanner) -> Result<crate::decode_groups::DecodePlan, String>,
+) -> Option<crate::decode_groups::DecodePlan> {
+    let vad_path = meeting_silero_path(config)?;
+    SileroPlanner::load(&vad_path, config)
+        .and_then(|silero| plan(&silero))
+        .inspect_err(|error| {
+            tracing::warn!(
+                vad_model = %vad_path.display(),
+                error = %error,
+                "Silero VAD failed while planning meeting chunks — falling back to energy VAD"
+            );
+        })
+        .ok()
+}
+
+fn plan_with_energy(
     samples: &[f32],
     config: &Config,
 ) -> (crate::decode_groups::DecodePlan, &'static str) {
     let target = meeting_group_target(config);
-
-    #[cfg(feature = "whisper")]
-    if let Some(vad_path) = meeting_silero_path(config) {
-        match plan_with_silero(&vad_path, samples, target) {
-            Ok(plan) => return (plan, SILERO_PLAN),
-            Err(error) => {
-                tracing::warn!(
-                    vad_model = %vad_path.display(),
-                    error = %error,
-                    "Silero VAD failed while planning meeting chunks — falling back to energy VAD"
-                );
-            }
-        }
-    }
-
     (
         crate::decode_groups::DecodePlan::for_source(samples, target),
         "energy",
@@ -3230,6 +3316,18 @@ pub(crate) fn load_audio_samples_with_format(
     format_extension: Option<&str>,
     config: &Config,
 ) -> Result<Vec<f32>, TranscribeError> {
+    let mut samples = load_audio_as_recorded(path, format_extension, config)?;
+    crate::audio_budget::normalize_in_place(&mut samples);
+    Ok(samples)
+}
+
+/// [`load_audio_samples_with_format`] before quiet audio is made louder. Only a WAV has
+/// its first level here, because the decoder for other formats makes them louder itself.
+pub(crate) fn load_audio_as_recorded(
+    path: &Path,
+    format_extension: Option<&str>,
+    config: &Config,
+) -> Result<Vec<f32>, TranscribeError> {
     let ext = format_extension
         .map(str::to_string)
         .or_else(|| {
@@ -3296,7 +3394,7 @@ pub(crate) fn load_audio_samples_with_format(
     Ok(samples)
 }
 
-/// Load WAV file as f32 samples, converting to 16kHz mono if needed.
+/// Load WAV file as f32 samples, converting to 16kHz mono if needed. The level stays.
 fn load_wav(path: &Path) -> Result<Vec<f32>, TranscribeError> {
     if let Some(file) = crate::pipeline::authorized_audio_stdin(path)? {
         return load_wav_stream(file);
@@ -3408,9 +3506,7 @@ fn load_wav_reader<R: Read>(reader: hound::WavReader<R>) -> Result<Vec<f32>, Tra
         return Err(TranscribeError::EmptyAudio);
     }
 
-    let mut resampled = resampler.finish()?;
-    crate::audio_budget::normalize_in_place(&mut resampled);
-    Ok(resampled)
+    Ok(resampler.finish()?)
 }
 
 /// Decode audio with ffmpeg (preferred for non-WAV formats).

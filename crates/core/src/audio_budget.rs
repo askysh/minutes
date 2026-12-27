@@ -450,13 +450,15 @@ where
     Ok(output)
 }
 
+/// Audio with a lower peak is made louder by [`normalize_in_place`].
+pub(crate) const QUIET_THRESHOLD: f32 = 0.1;
+
 pub(crate) fn normalize_in_place(samples: &mut [f32]) {
     let peak = samples
         .iter()
         .map(|sample| sample.abs())
         .fold(0.0_f32, f32::max);
     const TARGET_PEAK: f32 = 0.5;
-    const QUIET_THRESHOLD: f32 = 0.1;
     const NOISE_FLOOR: f32 = 0.0001;
     if peak < QUIET_THRESHOLD && peak > NOISE_FLOOR {
         let gain = (TARGET_PEAK / peak).min(100.0);

@@ -281,6 +281,146 @@ fn a_stem_with_a_word_each_minute_and_a_half_keeps_little_audio() {
     check_spans(&samples, &spans);
 }
 
+/// [`fake_silero`] for each way to hear a source: a quiet source is made louder, and the
+/// second try hears speech of half the level.
+type Fake = Box<dyn FnMut(&[f32]) -> Result<Vec<(usize, usize)>, String>>;
+
+fn fake_hearing(hearing: Hearing) -> Result<Fake, String> {
+    let again = if hearing.second_try().is_none() {
+        2.0
+    } else {
+        1.0
+    };
+    let gain = if hearing.is_quiet() {
+        10.0 * again
+    } else {
+        again
+    };
+    Ok(Box::new(move |samples: &[f32]| {
+        fake_silero(&samples.iter().map(|s| s * gain).collect::<Vec<_>>())
+    }))
+}
+
+fn kept_plans(samples: &[f32], poll: usize) -> Vec<KeptPlan> {
+    let mut growing = GrowingSource::new(fake_hearing, TARGET).unwrap();
+    for part in samples.chunks(poll) {
+        growing.push(part).unwrap();
+    }
+    let kept = growing.kept();
+    kept.map(|(hearing, known, pcm_sha256)| KeptPlan {
+        source: crate::transcript_checkpoint::CheckpointSource::Voice,
+        planner: "fake".into(),
+        hearing,
+        known,
+        pcm_sha256,
+    })
+    .collect()
+}
+
+fn whole_plan(samples: &[f32], kept: &[KeptPlan]) -> DecodePlan {
+    let kept: Vec<_> = kept.iter().collect();
+    plan_source(fake_hearing, samples, &kept, TARGET).unwrap()
+}
+
+fn at_level(samples: &[f32], level: f32) -> Vec<f32> {
+    samples.iter().map(|sample| sample * level).collect()
+}
+
+#[test]
+fn the_kept_plan_of_a_recording_gives_the_plan_of_the_whole_source() {
+    for seed in 1..4 {
+        let mut random = Random(seed * 32_452_843);
+        let normal = conversation(&mut random, 240 * RATE);
+        // Heard at once and only by the second try, for a normal and a quiet source.
+        for level in [1.0, 0.5, 0.45, 0.2, 0.03] {
+            let samples = at_level(&normal, level);
+            let without = whole_plan(&samples, &[]);
+            assert!(without.chunk_count() > 3, "seed {seed}, level {level}");
+            for stop in [100 * RATE + 77, samples.len()] {
+                let kept = kept_plans(&samples[..stop], RATE);
+                // `plan_source` also compares the two plans in the tests.
+                assert_eq!(whole_plan(&samples, &kept), without, "seed {seed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_kept_plan_leaves_only_the_last_seconds() {
+    let mut random = Random(77);
+    let normal = conversation(&mut random, 600 * RATE);
+    for (level, hearing) in [
+        (1.0, Hearing::Normal),
+        (0.2, Hearing::Quiet),
+        (0.5, Hearing::NormalAgain),
+        (0.03, Hearing::QuietAgain),
+    ] {
+        let samples = at_level(&normal, level);
+        let kept = kept_plans(&samples, RATE);
+        let plan = kept.iter().find(|plan| plan.hearing == hearing).unwrap();
+        let known = plan.known_groups(hearing, &samples).unwrap();
+        assert!(
+            samples.len() - known.at < 60 * RATE,
+            "{hearing:?} {}",
+            known.at
+        );
+    }
+    // Loud speech ends the plans that nobody needs then.
+    let kept = kept_plans(&normal, RATE);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].hearing, Hearing::Normal);
+}
+
+#[test]
+fn a_silent_source_keeps_its_plans_too() {
+    let samples = vec![0.0; 300 * RATE];
+    let kept = kept_plans(&samples, RATE);
+    assert_eq!(kept.len(), Hearing::ALL.len());
+    assert!(kept
+        .iter()
+        .all(|plan| samples.len() - plan.known.at < 60 * RATE));
+    assert!(whole_plan(&samples, &kept).groups().is_empty());
+}
+
+#[test]
+fn a_kept_plan_of_other_audio_is_not_used() {
+    let samples = conversation(&mut Random(5), 300 * RATE);
+    let kept = kept_plans(&samples, RATE);
+    let plan = &kept[0];
+    let used =
+        |plan: &KeptPlan, samples: &[f32]| plan.known_groups(plan.hearing, samples).is_some();
+    assert!(used(plan, &samples));
+    // Audio after the known part can differ. That is what is still to plan.
+    assert!(used(plan, &samples[..plan.known.at]));
+    assert!(!used(plan, &samples[..plan.known.at - 1]));
+    let mut other = samples.clone();
+    other[plan.known.at - 1] += 0.001;
+    assert!(!used(plan, &other));
+    assert_eq!(whole_plan(&other, &kept), whole_plan(&other, &[]));
+    assert!(plan.known_groups(Hearing::Quiet, &samples).is_none());
+}
+
+#[test]
+fn a_damaged_kept_plan_is_not_used() {
+    let samples = conversation(&mut Random(6), 300 * RATE);
+    let good = kept_plans(&samples, RATE).remove(0);
+    let damages: [fn(&mut KnownGroups); 7] = [
+        |known| known.at += RATE,
+        |known| known.groups[0].chunks.clear(),
+        |known| known.groups.swap(0, 1),
+        |known| known.groups[0].chunks[0].1 = 0,
+        |known| known.cuts.truncate(1),
+        |known| known.cuts[0] = known.at + 1,
+        |known| known.chunks += 1,
+    ];
+    for damage in damages {
+        let mut plan = good.clone();
+        damage(&mut plan.known);
+        assert!(plan.known_groups(plan.hearing, &samples).is_none());
+        assert_eq!(whole_plan(&samples, &[plan]), whole_plan(&samples, &[]));
+    }
+}
+
 /// Counts how often the detector hears each sample.
 #[test]
 fn the_detector_does_not_hear_the_same_audio_many_times() {
