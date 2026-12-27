@@ -5,7 +5,7 @@
 //! when words and times agree. Short or uncertain matches stay. Source
 //! provenance is not a person's identity.
 
-use crate::diarize::{CaptureSource, DiarizationResult};
+use crate::diarize::{CaptureSource, DiarizationResult, SpeakerSegment};
 use crate::echo_sound::Heard;
 use crate::transcribe::{FilterStats, TranscribeResult};
 use crate::word_match::normalized_words;
@@ -289,6 +289,65 @@ pub(crate) fn merge_sources(
     )
 }
 
+/// The voice of a line covers at least this share of it.
+const MIN_LINE_COVERAGE: f64 = 0.5;
+/// The voice of a line speaks at least this many times as long in it as the
+/// next one. Two voices that are about equal leave the line without a voice.
+const MIN_LEAD_OVER_NEXT_VOICE: f64 = 2.0;
+
+/// The speaker label with the largest overlap with `line`, when it is clear.
+///
+/// The times of a line and the turns of the diarizer never agree exactly: the
+/// diarizer leaves out breaths and short pauses, and the louder source takes
+/// whole seconds. So a gap or a short piece of another voice is normal, and
+/// only the shares count. Time marked UNKNOWN (two people at once, or a voice
+/// that could not be told) counts as time of another voice.
+///
+/// With `voices_told_apart`, `SPEAKER_1` is system audio in which the diarizer
+/// heard no voice. It is no person then, and it is no evidence.
+fn voice_of_line<'a>(
+    line: &SourceLine,
+    segments: &'a [SpeakerSegment],
+    voices_told_apart: bool,
+) -> Option<&'a str> {
+    let mut seconds: std::collections::BTreeMap<&str, f64> = std::collections::BTreeMap::new();
+    for segment in segments {
+        if !segment.start.is_finite() || !segment.end.is_finite() {
+            continue;
+        }
+        let overlap = segment.end.min(line.end) - segment.start.max(line.start);
+        if overlap > 0.0 {
+            *seconds.entry(segment.speaker.as_str()).or_default() += overlap;
+        }
+    }
+    let unknown = seconds.remove("UNKNOWN").unwrap_or_default();
+    let (mut best, mut next) = (None, 0.0_f64);
+    for (speaker, overlap) in seconds {
+        let can_be_heard_here = match line.source {
+            CaptureSource::Voice => speaker == "SPEAKER_0",
+            CaptureSource::System => {
+                speaker != "SPEAKER_0" && !(voices_told_apart && speaker == "SPEAKER_1")
+            }
+            _ => false,
+        };
+        if !can_be_heard_here {
+            continue;
+        }
+        match best {
+            Some((_, most)) if overlap <= most => next = next.max(overlap),
+            _ => {
+                next = best
+                    .replace((speaker, overlap))
+                    .map_or(0.0, |(_, most)| most)
+            }
+        }
+    }
+    let (speaker, overlap) = best?;
+    (overlap >= MIN_LINE_COVERAGE * (line.end - line.start)
+        && overlap >= MIN_LEAD_OVER_NEXT_VOICE * next.max(unknown))
+    .then_some(speaker)
+}
+
 impl SourceTranscript {
     fn render(&self) -> String {
         self.lines
@@ -305,13 +364,19 @@ impl SourceTranscript {
 
     /// Only source-aware diarization has the reserved local SPEAKER_0 vs
     /// system-label contract. An ordinary mixed-audio cluster number cannot
-    /// establish source membership. Even source-aware labels must cover the
-    /// whole utterance unambiguously; otherwise keep the capture-source label.
+    /// establish source membership. A line without one clear voice (see
+    /// [`voice_of_line`]) keeps the capture-source label.
     pub(crate) fn apply_speakers(&self, transcript: &str, result: &DiarizationResult) -> String {
         let rendered: Vec<_> = transcript.lines().collect();
         if rendered.len() != self.lines.len() || !result.source_aware {
             return transcript.to_string();
         }
+        let voices_told_apart = result.segments.iter().any(|segment| {
+            !matches!(
+                segment.speaker.as_str(),
+                "SPEAKER_0" | "SPEAKER_1" | "UNKNOWN"
+            )
+        });
         self.lines
             .iter()
             .zip(rendered)
@@ -322,50 +387,12 @@ impl SourceTranscript {
                 let Some(ts) = &line.timestamp else {
                     return format!("{rendered}\n");
                 };
-                let overlapping: Vec<_> = result
-                    .segments
-                    .iter()
-                    .filter(|segment| {
-                        segment.start.is_finite()
-                            && segment.end.is_finite()
-                            && segment.start < line.end
-                            && segment.end > line.start
-                    })
-                    .collect();
-                if overlapping
-                    .iter()
-                    .any(|segment| segment.speaker == "UNKNOWN")
-                {
-                    return format!("{rendered}\n");
-                }
-                let mut candidates: Vec<_> = overlapping
-                    .into_iter()
-                    .filter(|segment| match line.source {
-                        CaptureSource::Voice => segment.speaker == "SPEAKER_0",
-                        CaptureSource::System => segment.speaker != "SPEAKER_0",
-                        _ => false,
-                    })
-                    .collect();
-                candidates.sort_by(|a, b| a.start.total_cmp(&b.start));
-                let Some(first) = candidates.first() else {
+                let Some(speaker) = voice_of_line(line, &result.segments, voices_told_apart) else {
                     return format!("{rendered}\n");
                 };
-                if first.start > line.start + 0.5 {
-                    return format!("{rendered}\n");
-                }
-                let mut end = first.end;
-                for candidate in &candidates[1..] {
-                    if candidate.speaker != first.speaker || candidate.start > end + 0.5 {
-                        return format!("{rendered}\n");
-                    }
-                    end = end.max(candidate.end);
-                }
-                if end < line.end - 0.5 {
-                    return format!("{rendered}\n");
-                }
                 format!(
                     "[{} {ts}] [{}] {}\n",
-                    first.speaker,
+                    speaker,
                     source_label(line.source),
                     text.trim()
                 )
@@ -377,7 +404,6 @@ impl SourceTranscript {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diarize::SpeakerSegment;
     use crate::transcribe::TranscriptSegment;
 
     // Exercise the compiled default while leaving the original merge regressions
@@ -545,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn abstains_when_multiple_system_speakers_overlap_or_an_utterance_crosses_a_turn() {
+    fn abstains_when_two_system_speakers_share_an_utterance_about_equally() {
         let (merged, sources) =
             merge_sources(result("", 4.0), result("[0:01] several people\n", 4.0));
         let mut diarization = source_diarization();
@@ -566,6 +592,124 @@ mod tests {
             merged.text,
             "system audio is never assigned to the microphone speaker"
         );
+    }
+
+    /// One person on the other side, whose lines have breaths and pauses.
+    #[test]
+    fn one_caller_never_gets_a_second_label() {
+        let lines: Vec<(f64, f64, &str)> = (0..32)
+            .map(|n| (n as f64 * 5.0, n as f64 * 5.0 + 4.0, "the garden opens"))
+            .collect();
+        let (merged, sources) = merge_sources(timed(&[]), timed(&lines));
+        let mut turns = Vec::new();
+        for (n, (start, _, _)) in lines.iter().enumerate() {
+            // A pause of 0.7 s in each line, and SPEAKER_1 where the diarizer
+            // heard no voice. In the last line it heard nothing.
+            let pieces: &[(&str, f64, f64)] = if n == 31 {
+                &[("SPEAKER_1", 0.0, 5.0)]
+            } else {
+                &[
+                    ("SPEAKER_1", 0.0, 0.6),
+                    ("SPEAKER_2", 0.6, 1.8),
+                    ("SPEAKER_1", 1.8, 2.5),
+                    ("SPEAKER_2", 2.5, 3.9),
+                    ("SPEAKER_1", 3.9, 5.0),
+                ]
+            };
+            turns.extend(pieces.iter().map(|(speaker, from, to)| SpeakerSegment {
+                speaker: (*speaker).into(),
+                start: start + from,
+                end: start + to,
+            }));
+        }
+        let mut diarization = source_diarization();
+        diarization.segments = turns;
+        let labelled = sources.apply_speakers(&merged.text, &diarization);
+        let labels: Vec<_> = labelled
+            .lines()
+            .map(|line| line[1..].split(' ').next().unwrap())
+            .collect();
+        assert_eq!(labels.len(), 32);
+        assert!(labels[..31].iter().all(|label| *label == "SPEAKER_2"));
+        assert_eq!(labels[31], "SYSTEM");
+    }
+
+    /// One system line from 10 s to 14 s, and the label it gets from `turns`.
+    fn label_of_system_line(turns: &[(&str, f64, f64)]) -> String {
+        let (merged, sources) = merge_sources(
+            timed(&[]),
+            timed(&[(10.0, 14.0, "the garden opens in the spring")]),
+        );
+        let mut diarization = source_diarization();
+        diarization.segments = turns
+            .iter()
+            .map(|(speaker, start, end)| SpeakerSegment {
+                speaker: (*speaker).into(),
+                start: *start,
+                end: *end,
+            })
+            .collect();
+        let text = sources.apply_speakers(&merged.text, &diarization);
+        text[1..text.find(' ').unwrap()].to_string()
+    }
+
+    #[test]
+    fn a_pause_inside_a_line_does_not_take_its_voice() {
+        // The seconds in which the diarizer hears no voice are SPEAKER_1.
+        let turns = [
+            ("SPEAKER_2", 9.0, 11.4),
+            ("SPEAKER_1", 11.4, 12.1),
+            ("SPEAKER_2", 12.1, 15.0),
+            ("SPEAKER_3", 20.0, 24.0),
+        ];
+        assert_eq!(label_of_system_line(&turns), "SPEAKER_2");
+        // The same pause without any label, and a second in which the
+        // microphone was louder.
+        let turns = [
+            ("SPEAKER_2", 9.0, 11.0),
+            ("SPEAKER_0", 11.0, 12.0),
+            ("SPEAKER_2", 12.7, 15.0),
+        ];
+        assert_eq!(label_of_system_line(&turns), "SPEAKER_2");
+    }
+
+    #[test]
+    fn the_end_of_another_turn_does_not_take_the_voice_of_a_line() {
+        let turns = [("SPEAKER_3", 8.0, 10.6), ("SPEAKER_2", 10.6, 15.0)];
+        assert_eq!(label_of_system_line(&turns), "SPEAKER_2");
+    }
+
+    #[test]
+    fn a_line_without_one_clear_voice_keeps_the_source_label() {
+        // Two people, about the same time each.
+        let turns = [("SPEAKER_2", 9.0, 11.8), ("SPEAKER_3", 11.8, 15.0)];
+        assert_eq!(label_of_system_line(&turns), "SYSTEM");
+        // A voice in less than half of the line.
+        let turns = [("SPEAKER_2", 10.0, 11.5), ("SPEAKER_1", 11.5, 15.0)];
+        assert_eq!(label_of_system_line(&turns), "SYSTEM");
+        // Only audio in which the diarizer heard no voice, in a call where it
+        // told people apart.
+        let turns = [("SPEAKER_1", 9.0, 15.0), ("SPEAKER_2", 20.0, 24.0)];
+        assert_eq!(label_of_system_line(&turns), "SYSTEM");
+        // The microphone speaker is never the voice of system audio.
+        assert_eq!(label_of_system_line(&[("SPEAKER_0", 9.0, 15.0)]), "SYSTEM");
+    }
+
+    #[test]
+    fn unknown_time_counts_against_a_voice_by_its_length() {
+        let turns = [("UNKNOWN", 10.0, 10.8), ("SPEAKER_2", 10.8, 15.0)];
+        assert_eq!(label_of_system_line(&turns), "SPEAKER_2");
+        // Two people at once for most of the line.
+        let turns = [("SPEAKER_2", 9.0, 14.0), ("UNKNOWN", 9.5, 14.5)];
+        assert_eq!(label_of_system_line(&turns), "SYSTEM");
+        let turns = [("SPEAKER_2", 9.0, 11.9), ("UNKNOWN", 11.9, 15.0)];
+        assert_eq!(label_of_system_line(&turns), "SYSTEM");
+    }
+
+    #[test]
+    fn one_system_voice_keeps_its_label_when_nobody_was_told_apart() {
+        let turns = [("SPEAKER_1", 9.0, 12.0), ("SPEAKER_1", 12.4, 15.0)];
+        assert_eq!(label_of_system_line(&turns), "SPEAKER_1");
     }
 
     #[test]
