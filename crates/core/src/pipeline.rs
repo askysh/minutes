@@ -1004,6 +1004,28 @@ fn evaluate_speaker_voice_matches(
 }
 
 /// Match diarized speaker evidence against enrolled voice profiles (Level 2).
+fn active_voice_profiles(model_id: &str) -> Vec<crate::voice::ActiveProfile> {
+    crate::voice::open_db()
+        .ok()
+        .and_then(|conn| {
+            if let Err(error) = crate::voice::migrate_legacy_profiles(&conn) {
+                tracing::warn!(%error, "failed to migrate legacy voice profiles before matching");
+            }
+            crate::voice::list_active_profiles(&conn, model_id).ok()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether [`match_speakers_by_voice`] can return the recorder's name at all.
+/// Without an enrolled voice of the recorder it cannot, whatever the audio says.
+fn can_match_self_by_voice(config: &Config, my_name: &str) -> bool {
+    let slug = slugify(my_name);
+    config.voice.enabled
+        && active_voice_profiles(crate::voice::model_version(config))
+            .iter()
+            .any(|profile| profile.name == my_name || profile.person_slug == slug)
+}
+
 fn match_speakers_by_voice(
     config: &Config,
     diarization_embeddings: &std::collections::HashMap<String, Vec<f32>>,
@@ -1021,15 +1043,7 @@ fn match_speakers_by_voice(
     }
 
     let model_id = crate::voice::model_version(config);
-    let profiles = crate::voice::open_db()
-        .ok()
-        .and_then(|conn| {
-            if let Err(error) = crate::voice::migrate_legacy_profiles(&conn) {
-                tracing::warn!(%error, "failed to migrate legacy voice profiles before matching");
-            }
-            crate::voice::list_active_profiles(&conn, model_id).ok()
-        })
-        .unwrap_or_default();
+    let profiles = active_voice_profiles(model_id);
 
     if profiles.is_empty() {
         return VoiceMatchResult {
@@ -3486,6 +3500,20 @@ fn single_stem_speaker_self_attribution(
     }
     if let Some(stems) = diarize::discover_stems(audio_path) {
         if let Some(source_backed_label) = source_backed_speaker_label.clone() {
+            // Diarizing the voice stem takes as long as diarizing the call, and
+            // on this path it only decides if a voice match confirms the name.
+            if !can_match_self_by_voice(config, my_name) {
+                return SelfAttributionOutcome::applied(
+                    diarize::SpeakerAttribution {
+                        speaker_label: source_backed_label,
+                        name: my_name.clone(),
+                        confidence: diarize::Confidence::Medium,
+                        source: diarize::AttributionSource::Deterministic,
+                    },
+                    SelfAttributionAppliedVia::SourceBackedStem,
+                    voice_stem_fallback_note(false, false),
+                );
+            }
             if let Some(voice_stem_result) = diarize::diarize(&stems.voice, config) {
                 let voice_stem_speakers = diarize::attributed_speaker_count(&voice_stem_result);
                 let voice_match = match_speakers_by_voice(
@@ -12287,6 +12315,57 @@ exit 1
             outcome.debug.fallback_reason,
             Some(SelfAttributionSkippedReason::NoStems)
         );
+    }
+
+    #[test]
+    fn self_attribution_does_not_diarize_the_voice_stem_without_an_enrolled_voice() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("call.wav");
+        for name in ["call.wav", "call.voice.wav", "call.system.wav"] {
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut wav = hound::WavWriter::create(dir.path().join(name), spec).unwrap();
+            for n in 0..32_000_i32 {
+                wav.write_sample(((n % 100) * 100) as i16).unwrap();
+            }
+            wav.finalize().unwrap();
+        }
+        let mut config = Config::default();
+        // No models: a diarization of the stem fails, and the outcome says so.
+        config.diarization.model_path = dir.path().join("none");
+        config.identity.name = Some("Mat".into());
+        config.voice.enabled = false;
+
+        let outcome = single_stem_speaker_self_attribution(
+            &audio,
+            &config,
+            &VoiceMatchResult {
+                attributions: vec![],
+                self_profile_exists: false,
+                diagnostics: vec![],
+            },
+            true,
+            "[SPEAKER_0 0:00] hello\n",
+            &["SPEAKER_0".to_string()],
+            &std::collections::HashSet::new(),
+        );
+
+        let attribution = outcome.attribution.expect("the voice stem is the recorder");
+        assert_eq!(attribution.name, "Mat");
+        assert_eq!(attribution.confidence, diarize::Confidence::Medium);
+        assert_eq!(
+            outcome.debug.applied_via,
+            Some(SelfAttributionAppliedVia::SourceBackedStem)
+        );
+        assert_eq!(
+            outcome.debug.fallback_reason,
+            Some(SelfAttributionSkippedReason::NoSelfProfile)
+        );
+        assert_eq!(outcome.debug.voice_stem_speaker_count, None);
     }
 
     #[test]
