@@ -3271,6 +3271,28 @@ fn starts_lowercase_word(word: &str) -> bool {
         .is_some_and(char::is_lowercase)
 }
 
+/// The sentence is over, or somebody broke off or was interrupted.
+fn closes_a_sentence(word: &str) -> bool {
+    word.trim_end_matches(['"', '\'', ')', ']', '”', '’', '»', '」'])
+        .ends_with([
+            '.', '?', '!', '…', '-', '–', '—', '।', '॥', '。', '？', '！', '؟', '۔',
+        ])
+}
+
+/// True when the diarizer heard nobody at the middle of the word. The label of
+/// such a word is only a guess from the next turn or the one before
+/// ([`speaker_observation`]).
+fn lies_in_no_turn(
+    word: &crate::word_timing::WordTiming,
+    exclusive_segments: &[SpeakerSegment],
+) -> bool {
+    let middle = (word.start + word.end) * 0.5;
+    let next = exclusive_segments.partition_point(|segment| segment.end <= middle);
+    exclusive_segments
+        .get(next)
+        .is_none_or(|segment| segment.start > middle)
+}
+
 /// Smooth 1-word unpunctuated boundary bleed inside a single ASR segment.
 ///
 /// Pyannote turn boundaries have ~100–250ms onset/offset lag relative to ASR
@@ -3284,9 +3306,17 @@ fn starts_lowercase_word(word: &str) -> bool {
 ///    (`"... before 5. Will"` / `"do. Talk morning."`), where the next run
 ///    clearly continues mid-sentence with a lowercase word.
 ///
+/// 3. The recognizer often puts the last word of a sentence too late, into the
+///    pause before the next turn, and the next speaker gets it (`"about 60"` /
+///    `"visitors."`). No turn covers such a word. A real answer has a turn of
+///    its own.
+///
 /// Real 1-word speaker turns with sentence punctuation (`"Yes."`, `"No!"`) and
 /// explicit overlap abstentions (`"UNKNOWN"`) are preserved untouched.
-fn smooth_segment_boundary_runs<'a>(mut runs: Vec<TimedWordRun<'a>>) -> Vec<WordRun> {
+fn smooth_segment_boundary_runs<'a>(
+    mut runs: Vec<TimedWordRun<'a>>,
+    exclusive_segments: &[SpeakerSegment],
+) -> Vec<WordRun> {
     if runs.len() < 2 {
         return runs.into_iter().map(TimedWordRun::into_word_run).collect();
     }
@@ -3351,6 +3381,29 @@ fn smooth_segment_boundary_runs<'a>(mut runs: Vec<TimedWordRun<'a>>) -> Vec<Word
         }
     }
 
+    // 4. A word that ends an open sentence and lies in no turn goes back to the
+    //    run that has the rest of the sentence. UNKNOWN is no obstacle: here it
+    //    is the label of the next turn, not two people at this word.
+    for i in 1..runs.len() {
+        let belongs_to_run_before = {
+            let prev = &runs[i - 1];
+            let word = runs[i].words[0];
+            prev.is_attributed_speaker()
+                && prev.words.len() >= 2
+                && prev
+                    .words
+                    .last()
+                    .is_some_and(|last| !closes_a_sentence(&last.text))
+                && closes_a_sentence(&word.text)
+                && lies_in_no_turn(word, exclusive_segments)
+        };
+        if belongs_to_run_before {
+            let word = runs[i].words.remove(0);
+            runs[i - 1].words.push(word);
+        }
+    }
+    runs.retain(|run| !run.words.is_empty());
+
     runs.into_iter().map(TimedWordRun::into_word_run).collect()
 }
 
@@ -3385,7 +3438,7 @@ fn split_segment_by_word_speakers(
         });
     }
 
-    Some(smooth_segment_boundary_runs(runs))
+    Some(smooth_segment_boundary_runs(runs, exclusive_segments))
 }
 
 /// Attribute an ASR interval only when every intersecting raw observation agrees.
@@ -6047,6 +6100,135 @@ mod tests {
             labeled_overlap,
             "[UNKNOWN 0:00] Hold\n[SPEAKER_1 0:01] let us check.\n"
         );
+    }
+
+    /// The lines of one recognized segment, for words and turns with times.
+    fn attributed(words: &[(&str, f64, f64)], turns: &[(&str, f64, f64)]) -> Vec<String> {
+        let text: Vec<_> = words.iter().map(|(word, ..)| *word).collect();
+        let segment = crate::transcribe::TranscriptSegment {
+            start: words[0].1,
+            end: words[words.len() - 1].2,
+            text: text.join(" "),
+            words: words
+                .iter()
+                .map(|(text, start, end)| crate::word_timing::WordTiming {
+                    start: *start,
+                    end: *end,
+                    text: (*text).into(),
+                })
+                .collect(),
+        };
+        let result = DiarizationResult {
+            segments: turns
+                .iter()
+                .map(|(speaker, start, end)| SpeakerSegment {
+                    speaker: (*speaker).into(),
+                    start: *start,
+                    end: *end,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        attribute_transcript_segments(&[segment], &result)
+            .into_iter()
+            .map(|line| format!("{}: {}", line.speaker.unwrap_or_default(), line.text))
+            .collect()
+    }
+
+    /// "We expect about 60" from 0 to 4 s, and then `word`.
+    fn after_an_open_sentence(word: (&str, f64, f64), turns: &[(&str, f64, f64)]) -> Vec<String> {
+        attributed(
+            &[
+                ("We", 0.0, 1.0),
+                ("expect", 1.0, 2.0),
+                ("about", 2.0, 3.0),
+                ("60", 3.0, 4.0),
+                word,
+            ],
+            turns,
+        )
+    }
+
+    #[test]
+    fn the_last_word_of_a_sentence_in_a_pause_goes_back_to_its_speaker() {
+        let turns = [("SPEAKER_1", 0.0, 4.0), ("SPEAKER_2", 4.8, 9.0)];
+        for word in ["visitors.", "Sunday.", "लोग।", "人。"] {
+            assert_eq!(
+                after_an_open_sentence((word, 4.3, 4.6), &turns),
+                [format!("SPEAKER_1: We expect about 60 {word}")]
+            );
+        }
+        // The next turn is one of two people at once. The word is not in it.
+        assert_eq!(
+            after_an_open_sentence(
+                ("visitors.", 4.3, 4.6),
+                &[
+                    ("SPEAKER_1", 0.0, 4.0),
+                    ("SPEAKER_1", 4.8, 6.0),
+                    ("SPEAKER_2", 4.8, 6.0),
+                ],
+            ),
+            ["SPEAKER_1: We expect about 60 visitors."]
+        );
+        // The next speaker goes on in the same recognized segment.
+        assert_eq!(
+            attributed(
+                &[
+                    ("About", 0.0, 2.0),
+                    ("60", 2.0, 4.0),
+                    ("visitors.", 4.3, 4.6),
+                    ("That", 4.8, 5.0),
+                    ("works.", 5.0, 5.5),
+                ],
+                &turns,
+            ),
+            ["SPEAKER_1: About 60 visitors.", "SPEAKER_2: That works."]
+        );
+    }
+
+    #[test]
+    fn a_word_with_a_turn_of_its_own_stays_a_turn() {
+        // Short answers, with a capital letter or without.
+        for word in ["Yes.", "No!", "okay.", "हाँ."] {
+            assert_eq!(
+                after_an_open_sentence(
+                    (word, 4.3, 4.6),
+                    &[("SPEAKER_1", 0.0, 4.0), ("SPEAKER_2", 4.2, 4.7)],
+                ),
+                [
+                    "SPEAKER_1: We expect about 60".to_string(),
+                    format!("SPEAKER_2: {word}")
+                ]
+            );
+        }
+        // Two people at once at this word.
+        assert_eq!(
+            after_an_open_sentence(
+                ("visitors.", 4.3, 4.6),
+                &[
+                    ("SPEAKER_1", 0.0, 4.0),
+                    ("SPEAKER_1", 4.2, 4.7),
+                    ("SPEAKER_2", 4.2, 4.7),
+                ],
+            ),
+            ["SPEAKER_1: We expect about 60", "UNKNOWN: visitors."]
+        );
+    }
+
+    #[test]
+    fn an_answer_in_a_pause_after_a_whole_sentence_stays_a_turn() {
+        for last in ["60.", "60?", "sixty—"] {
+            assert_eq!(
+                attributed(
+                    &[("About", 0.0, 2.0), (last, 2.0, 4.0), ("Yes.", 4.3, 4.6)],
+                    &[("SPEAKER_1", 0.0, 4.0), ("SPEAKER_2", 4.8, 9.0)],
+                ),
+                [
+                    format!("SPEAKER_1: About {last}"),
+                    "SPEAKER_2: Yes.".to_string()
+                ]
+            );
+        }
     }
 
     #[test]
