@@ -2542,7 +2542,7 @@ impl DualSourceSlots {
     fn safe_slot(&self) -> Option<u64> {
         if self.voice_missing && self.by_time.is_none() {
             // The first audio of a new microphone is a little older than the call side.
-            return Some(self.system.last?.saturating_sub(3));
+            return self.system.last?.checked_sub(3);
         }
         // Let both sources reach a slot before padding missing audio.
         Some(self.voice.last?.min(self.system.last?).saturating_sub(1))
@@ -6545,6 +6545,23 @@ mod tests {
         assert_eq!((slots.voice.shift, slots.system.shift), (0, 0));
         assert_eq!(slots.voice.last, Some(599));
         assert_eq!(slots.system.last, Some(599));
+    }
+
+    /// The first audio of a new microphone can be 0.3 s older than the call side, also at
+    /// the start of a recording.
+    #[cfg(feature = "streaming")]
+    #[test]
+    fn the_first_slots_wait_for_a_microphone_that_is_away() {
+        let start = Instant::now();
+        let mut slots = DualSourceSlots {
+            voice_missing: true,
+            ..Default::default()
+        };
+        let safe = [0, 1, 2, 3, 4].map(|index| {
+            slots.queue_system(test_chunk(index, 0.2, start));
+            slots.safe_slot()
+        });
+        assert_eq!(safe, [None, None, None, Some(0), Some(1)]);
     }
 
     /// The first packets of a headset can come late, all at once, or never.
