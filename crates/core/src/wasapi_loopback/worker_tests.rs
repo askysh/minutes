@@ -464,5 +464,8 @@ fn silence_goes_on_while_all_calls_hang_and_the_device_is_recorded_after_that() 
         events.send(packet).unwrap();
         heard = next_chunk(&mut index).rms > 0.2;
     }
-    assert_eq!(capture.device().as_deref(), Some("Headphones"));
+    // The worker gives its name just after the first sound.
+    wait_until("the name of the new device", || {
+        capture.device().as_deref() == Some("Headphones")
+    });
 }
