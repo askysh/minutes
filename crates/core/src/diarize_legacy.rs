@@ -3,6 +3,97 @@
 use super::*;
 const MAX_EMBEDDING_SECONDS: usize = 60;
 
+/// The group of one speech segment.
+#[cfg(feature = "diarize")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentGroup {
+    /// Too short for an embedding: it takes the label of the segment before it.
+    Inherit,
+    Speaker(usize),
+    /// Its group had to make room for one with more speech.
+    LeftOut,
+}
+
+/// Online clustering against running-average templates, with at most `limit`
+/// groups. A call with a sensitive threshold can have more: then the group with
+/// the least speech is left out, and its segments become `UNKNOWN`. Failing
+/// there would take the labels of everybody.
+#[cfg(feature = "diarize")]
+struct SpeakerGroups {
+    threshold: f32,
+    limit: usize,
+    /// (running average embedding, segment count)
+    templates: Vec<(Vec<f32>, usize)>,
+    /// Seconds of speech, parallel to `templates`.
+    seconds: Vec<f64>,
+    segments: Vec<SegmentGroup>,
+}
+
+#[cfg(feature = "diarize")]
+impl SpeakerGroups {
+    fn new(threshold: f32, limit: usize) -> Self {
+        Self {
+            threshold,
+            limit,
+            templates: Vec::new(),
+            seconds: Vec::new(),
+            segments: Vec::new(),
+        }
+    }
+
+    /// Adds the next segment to the nearest group, or to a new one.
+    fn add(&mut self, embedding: Vec<f32>, seconds: f64) {
+        // Find best matching speaker by cosine similarity
+        let mut best_id = None;
+        let mut best_sim = self.threshold;
+        for (id, (template, _)) in self.templates.iter().enumerate() {
+            let sim = crate::voice::cosine_similarity(&embedding, template);
+            if sim > best_sim {
+                best_sim = sim;
+                best_id = Some(id);
+            }
+        }
+
+        let group = match best_id {
+            Some(id) => {
+                let (ref mut template, ref mut count) = self.templates[id];
+                let old_count = *count as f32;
+                let new_count = old_count + 1.0;
+                for (i, val) in embedding.iter().enumerate() {
+                    template[i] = (template[i] * old_count + val) / new_count;
+                }
+                *count += 1;
+                self.seconds[id] += seconds;
+                SegmentGroup::Speaker(id)
+            }
+            None if self.templates.len() < self.limit => {
+                self.templates.push((embedding, 1));
+                self.seconds.push(seconds);
+                SegmentGroup::Speaker(self.templates.len() - 1)
+            }
+            None => self.replace_smallest(embedding, seconds),
+        };
+        self.segments.push(group);
+    }
+
+    fn replace_smallest(&mut self, embedding: Vec<f32>, seconds: f64) -> SegmentGroup {
+        let smallest = (0..self.seconds.len())
+            .min_by(|&a, &b| self.seconds[a].total_cmp(&self.seconds[b]))
+            .filter(|&id| self.seconds[id] < seconds);
+        let Some(id) = smallest else {
+            return SegmentGroup::LeftOut;
+        };
+        for group in &mut self.segments {
+            if *group == SegmentGroup::Speaker(id) {
+                *group = SegmentGroup::LeftOut;
+            }
+        }
+        self.templates[id] = (embedding, 1);
+        self.seconds[id] = seconds;
+        SegmentGroup::Speaker(id)
+    }
+}
+
 #[cfg(feature = "diarize")]
 pub(super) fn diarize_legacy_speech_regions(
     audio_path: &Path,
@@ -108,10 +199,7 @@ pub(super) fn diarize_legacy_speech_regions(
         "speech segments after merge"
     );
 
-    // speaker_templates[i] = (running average embedding, segment count)
-    let mut speaker_templates: Vec<(Vec<f32>, usize)> = Vec::new();
-    // Per-segment: which speaker index was assigned
-    let mut seg_speaker_ids: Vec<usize> = Vec::new();
+    let mut groups = SpeakerGroups::new(threshold, MAX_SPEAKER_TEMPLATES);
     // Reliable embeddings parallel to `speech_segments`. Short segments stay
     // `None` and are never allowed to vote on an identity decision.
     let mut seg_embeddings: Vec<Option<(Vec<f32>, f64)>> = Vec::new();
@@ -136,7 +224,7 @@ pub(super) fn diarize_legacy_speech_regions(
         // Skip too-short segments for clustering; they still appear in the
         // transcript but inherit the nearest speaker label.
         if seg_i16.len() < min_embed_samples {
-            seg_speaker_ids.push(usize::MAX); // sentinel: inherit later
+            groups.segments.push(SegmentGroup::Inherit);
             seg_embeddings.push(None);
             continue;
         }
@@ -149,40 +237,13 @@ pub(super) fn diarize_legacy_speech_regions(
         let embedding_seconds = (embed_end - seg.start_sample) as f64 / sample_rate as f64;
         seg_embeddings.push(Some((embedding.clone(), embedding_seconds)));
 
-        // Find best matching speaker by cosine similarity
-        let mut best_id = None;
-        let mut best_sim = threshold;
-        for (id, (template, _)) in speaker_templates.iter().enumerate() {
-            let sim = crate::voice::cosine_similarity(&embedding, template);
-            if sim > best_sim {
-                best_sim = sim;
-                best_id = Some(id);
-            }
-        }
-
-        let speaker_id = match best_id {
-            Some(id) => {
-                let (ref mut template, ref mut count) = speaker_templates[id];
-                let old_count = *count as f32;
-                let new_count = old_count + 1.0;
-                for (i, val) in embedding.iter().enumerate() {
-                    template[i] = (template[i] * old_count + val) / new_count;
-                }
-                *count += 1;
-                id
-            }
-            None => {
-                if speaker_templates.len() >= MAX_SPEAKER_TEMPLATES {
-                    return Err("diarization speaker-template budget exceeded".into());
-                }
-                let id = speaker_templates.len();
-                speaker_templates.push((embedding, 1));
-                id
-            }
-        };
-
-        seg_speaker_ids.push(speaker_id);
+        groups.add(embedding, embedding_seconds);
     }
+    let SpeakerGroups {
+        templates: speaker_templates,
+        segments: seg_groups,
+        ..
+    } = groups;
 
     // Merge pass: if two speaker templates are similar enough, merge them.
     // This catches cases where early segments created separate speakers
@@ -245,13 +306,13 @@ pub(super) fn diarize_legacy_speech_regions(
     let mut segments = Vec::new();
 
     // First pass: resolve labels for non-skipped segments
-    let resolved_labels: Vec<Option<String>> = seg_speaker_ids
+    let resolved_labels: Vec<Option<String>> = seg_groups
         .iter()
-        .map(|&raw_id| {
-            if raw_id == usize::MAX {
-                None
-            } else {
-                let canonical_id = merge_map[raw_id];
+        .map(|group| match group {
+            SegmentGroup::Inherit => None,
+            SegmentGroup::LeftOut => Some("UNKNOWN".to_string()),
+            SegmentGroup::Speaker(raw_id) => {
+                let canonical_id = merge_map[*raw_id];
                 Some(canonical_to_label[&canonical_id].clone())
             }
         })
@@ -298,6 +359,9 @@ pub(super) fn diarize_legacy_speech_regions(
         let Some((embedding, embedding_seconds)) = evidence else {
             continue;
         };
+        if final_labels[idx] == "UNKNOWN" {
+            continue;
+        }
         speaker_embedding_segments
             .entry(final_labels[idx].clone())
             .or_default()
@@ -676,6 +740,44 @@ mod tests {
             start_sample: (start_s * sr as f64) as usize,
             end_sample: (end_s * sr as f64) as usize,
         }
+    }
+
+    #[cfg(feature = "diarize")]
+    #[test]
+    fn more_groups_than_labels_leave_out_the_ones_with_the_least_speech() {
+        let voice = |id: usize| {
+            let mut embedding = vec![0.0_f32; 100];
+            embedding[id] = 1.0;
+            embedding
+        };
+        let mut groups = SpeakerGroups::new(0.4, 64);
+        // Two people who speak a lot, 80 short voices, and a third person who
+        // comes in late.
+        for _ in 0..10 {
+            groups.add(voice(0), 8.0);
+            groups.add(voice(1), 5.0);
+        }
+        for id in 2..82 {
+            groups.add(voice(id), 1.5);
+        }
+        groups.add(voice(90), 4.0);
+        groups.add(voice(90), 4.0);
+
+        assert_eq!(groups.templates.len(), 64);
+        assert_eq!(groups.segments[0], SegmentGroup::Speaker(0));
+        assert_eq!(groups.segments[19], SegmentGroup::Speaker(1));
+        let late = &groups.segments[groups.segments.len() - 2..];
+        assert!(matches!(late[0], SegmentGroup::Speaker(_)));
+        assert_eq!(late[0], late[1]);
+        let left_out = groups
+            .segments
+            .iter()
+            .filter(|group| **group == SegmentGroup::LeftOut)
+            .count();
+        assert_eq!(left_out, 80 + 3 - 64);
+        // No other segment has the place that was given away.
+        let same = groups.segments.iter().filter(|g| **g == late[0]).count();
+        assert_eq!(same, 2);
     }
 
     #[cfg(feature = "diarize")]

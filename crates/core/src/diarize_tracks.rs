@@ -68,10 +68,16 @@ const SHORT_ASSIGN_MARGIN: f32 = 0.08;
 ///    and beats the runner-up by at least [`SHORT_ASSIGN_MARGIN`].
 ///
 /// Neither stage mutates core centroids or creates new speaker labels.
+///
+/// At most `max_speakers` speakers stay. Of more major speakers, those with the
+/// least speech are treated as shards: their turns join a voice that is clearly
+/// near, or become `UNKNOWN`. One call with many short voices then still has
+/// labels for the people who speak most.
 pub(super) fn refine_and_assign_short_turns(
     observations: &[Observation],
     short_observations: &[Observation],
     clustered: Clustered,
+    max_speakers: usize,
 ) -> RefinedClusters {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -97,13 +103,19 @@ pub(super) fn refine_and_assign_short_turns(
     // Stage 2A: consolidate tiny outlier shards on multi-minute meetings.
     if n >= MIN_CORE_OBS_FOR_SHARD_CONSOLIDATION {
         let min_major_secs = total_core_secs * SHARD_MAX_SPEECH_SHARE;
-        let major: Vec<usize> = members
+        let mut major: Vec<usize> = members
             .iter()
             .filter_map(|(&root, idxs)| {
                 let secs = cluster_secs.get(&root).copied().unwrap_or(0.0);
                 (idxs.len() >= MIN_MAJOR_CLUSTER_OBS || secs >= min_major_secs).then_some(root)
             })
             .collect();
+        if major.len() > max_speakers {
+            let secs = |root: &usize| cluster_secs.get(root).copied().unwrap_or(0.0);
+            major.sort_by(|a, b| secs(b).total_cmp(&secs(a)).then(a.cmp(b)));
+            major.truncate(max_speakers);
+            major.sort_unstable();
+        }
 
         if !major.is_empty() {
             let shards: Vec<usize> = members
@@ -260,7 +272,6 @@ impl Ord for Pair {
 pub(super) fn cluster_embeddings(
     observations: &[Observation],
     threshold: f32,
-    max_clusters: usize,
     mut cancelled: impl FnMut() -> bool,
 ) -> Result<Clustered, &'static str> {
     const MAX_OBSERVATIONS: usize = 2160;
@@ -375,9 +386,6 @@ pub(super) fn cluster_embeddings(
             )?;
         }
     }
-    if active.iter().filter(|&&value| value).count() > max_clusters {
-        return Err("diarization speaker-template budget exceeded");
-    }
     Ok(Clustered { roots, embeddings })
 }
 
@@ -457,7 +465,6 @@ mod tests {
         let result = cluster_embeddings(
             &[observation(&[1., 0.], 0), observation(&[1., 0.], 0)],
             0.4,
-            64,
             || false,
         )
         .unwrap();
@@ -475,7 +482,6 @@ mod tests {
                 observation(&[1., 0.], 160_000),
             ],
             0.4,
-            64,
             || false,
         )
         .unwrap();
@@ -493,7 +499,6 @@ mod tests {
                 observation(&[1., 0.], 1),
             ],
             0.3,
-            64,
             || false,
         )
         .unwrap();
@@ -507,7 +512,7 @@ mod tests {
             observation(&[1., 0.], 1),
             observation(&[0.8, 0.6], 1),
         ];
-        let result = cluster_embeddings(&input, 0.4, 64, || false).unwrap();
+        let result = cluster_embeddings(&input, 0.4, || false).unwrap();
         assert_eq!(result.roots[0], result.roots[2]);
         assert_ne!(result.roots[0], result.roots[1]);
     }
@@ -515,14 +520,49 @@ mod tests {
     #[test]
     fn clustering_is_cancelled_bounded_and_rejects_nonfinite_evidence() {
         let input = [observation(&[1., 0.], 0), observation(&[0., 1.], 0)];
-        assert!(cluster_embeddings(&input, 0.4, 1, || false).is_err());
-        assert!(cluster_embeddings(&input, 0.4, 64, || true).is_err());
-        assert!(cluster_embeddings(&[observation(&[f32::NAN], 0)], 0.4, 64, || false).is_err());
-        assert!(cluster_embeddings(&vec![observation(&[1.], 0); 2161], 0.4, 64, || false).is_err());
-        assert!(cluster_embeddings(&[], 0.4, 64, || false)
+        assert!(cluster_embeddings(&input, 0.4, || true).is_err());
+        assert!(cluster_embeddings(&[observation(&[f32::NAN], 0)], 0.4, || false).is_err());
+        assert!(cluster_embeddings(&vec![observation(&[1.], 0); 2161], 0.4, || false).is_err());
+        assert!(cluster_embeddings(&[], 0.4, || false)
             .unwrap()
             .roots
             .is_empty());
+    }
+
+    /// `voices` people, each with a direction of their own and `turns` turns of 3 s.
+    fn people(voices: usize, turns: impl Fn(usize) -> usize) -> Vec<Observation> {
+        let mut window = 0;
+        let mut all = Vec::new();
+        for voice in 0..voices {
+            for _ in 0..turns(voice) {
+                let mut embedding = vec![0.; voices];
+                embedding[voice] = 1.;
+                all.push(observation(&embedding, window));
+                window += 160_000;
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn more_voices_than_labels_keep_the_people_who_speak_most() {
+        // 70 voices with one turn each, and two people with ten turns.
+        let input = people(72, |voice| if voice >= 70 { 10 } else { 1 });
+        let clustered = cluster_embeddings(&input, 0.4, || false).unwrap();
+        let refined = refine_and_assign_short_turns(&input, &[], clustered, 64);
+        let kept: BTreeSet<_> = refined.core_roots.iter().flatten().collect();
+        assert_eq!(kept.len(), 2);
+        assert!(refined.core_roots[70..].iter().all(Option::is_some));
+
+        // More major speakers than labels: the ones with the least speech go.
+        let input = people(5, |voice| 3 + voice);
+        let clustered = cluster_embeddings(&input, 0.4, || false).unwrap();
+        let refined = refine_and_assign_short_turns(&input, &[], clustered, 2);
+        let kept: BTreeSet<_> = refined.core_roots.iter().flatten().collect();
+        assert_eq!(kept.len(), 2);
+        assert!(refined.core_roots[..12].iter().all(Option::is_none));
+        assert!(refined.core_roots[12..].iter().all(Option::is_some));
+        assert!(refined.core_evidence[..12].iter().all(|kept| !kept));
     }
 
     #[test]
@@ -585,8 +625,8 @@ mod tests {
             observation(&[1., 0.], 3),
             observation(&[0., 1.], 4),
         ];
-        let clustered = cluster_embeddings(&obs, 0.4, 64, || false).unwrap();
-        let refined = refine_and_assign_short_turns(&obs, &[], clustered);
+        let clustered = cluster_embeddings(&obs, 0.4, || false).unwrap();
+        let refined = refine_and_assign_short_turns(&obs, &[], clustered, 64);
         assert_eq!(refined.core_roots[0], refined.core_roots[3]);
         assert!(refined.core_roots[4].is_some());
         assert_ne!(refined.core_roots[0], refined.core_roots[4]);
@@ -627,7 +667,7 @@ mod tests {
             seconds: 1.8,
         });
 
-        let clustered = cluster_embeddings(&obs, 0.4, 64, || false).unwrap();
+        let clustered = cluster_embeddings(&obs, 0.4, || false).unwrap();
         let major_a = clustered.roots[0];
         let major_b = clustered.roots[12];
         assert_ne!(major_a, major_b);
@@ -636,7 +676,7 @@ mod tests {
         assert_ne!(clustered.roots[shard_a], clustered.roots[shard_c]);
         assert_ne!(clustered.roots[shard_b], clustered.roots[shard_c]);
 
-        let refined = refine_and_assign_short_turns(&obs, &[], clustered);
+        let refined = refine_and_assign_short_turns(&obs, &[], clustered, 64);
         assert_eq!(refined.core_roots[shard_a], Some(major_a));
         assert_eq!(refined.core_roots[shard_b], None);
         assert_eq!(refined.core_roots[shard_c], None);
@@ -659,7 +699,7 @@ mod tests {
             observation(&[0., 1., 0.], 4),
             observation(&[0., 1., 0.], 5),
         ];
-        let clustered = cluster_embeddings(&obs, 0.4, 64, || false).unwrap();
+        let clustered = cluster_embeddings(&obs, 0.4, || false).unwrap();
         let spk_a = clustered.roots[0];
         let centroid_a_before = clustered.embeddings[spk_a].clone();
 
@@ -690,7 +730,7 @@ mod tests {
             },
         ];
 
-        let refined = refine_and_assign_short_turns(&obs, &shorts, clustered);
+        let refined = refine_and_assign_short_turns(&obs, &shorts, clustered, 64);
         assert_eq!(refined.short_roots[0], Some(spk_a));
         assert_eq!(refined.short_roots[1], None);
         assert_eq!(refined.short_roots[2], None);
@@ -715,8 +755,8 @@ mod tests {
         let tied_shard_idx = obs.len();
         obs.push(observation(&[0.30, 0.30, 0.9055], 50));
 
-        let clustered = cluster_embeddings(&obs, 0.45, 64, || false).unwrap();
-        let refined = refine_and_assign_short_turns(&obs, &[], clustered);
+        let clustered = cluster_embeddings(&obs, 0.45, || false).unwrap();
+        let refined = refine_and_assign_short_turns(&obs, &[], clustered, 64);
         assert_eq!(
             refined.core_roots[tied_shard_idx], None,
             "tied outlier shard must abstain to UNKNOWN instead of breaking ties by cluster ID"

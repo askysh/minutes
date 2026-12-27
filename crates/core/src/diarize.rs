@@ -4090,16 +4090,14 @@ fn diarize_with_pyannote_rs(
             });
         }
     }
-    let clustered = speaker_tracks::cluster_embeddings(
-        &observations,
-        threshold,
-        MAX_SPEAKER_TEMPLATES,
-        || cancellation.is_cancelled(),
-    )?;
+    let clustered = speaker_tracks::cluster_embeddings(&observations, threshold, || {
+        cancellation.is_cancelled()
+    })?;
     let refined = speaker_tracks::refine_and_assign_short_turns(
         &observations,
         &short_observations,
         clustered,
+        MAX_SPEAKER_TEMPLATES,
     );
     let mut keep_evidence = vec![false; speech_segments.len()];
     for ((index, root), keep) in indices
