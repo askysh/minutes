@@ -1727,7 +1727,44 @@ fn transcribe_meeting_with_hints_inner(
 
 /// With fewer VAD chunks, the meeting path transcribes the whole file in one
 /// call.
-pub(crate) const MIN_MEETING_CHUNKS: usize = 2;
+const MIN_MEETING_CHUNKS: usize = 2;
+
+/// Whether the plan alone says what is spoken. Silero hears a quiet voice too, and it
+/// has a second try for one. A recorded side of a call often has few words or none, when
+/// its person mostly listens. The whole file would give Whisper all the noise of the call
+/// then, and Whisper makes words of it, under the name of that person.
+fn plan_says_all(vad_source: &str, hints: &DecodeHints) -> bool {
+    vad_source == SILERO_PLAN && hints.preserve_source_timeline
+}
+
+/// Whether to decode the groups of `plan`, or else [`transcribe_without_plan`].
+pub(crate) fn has_enough_chunks(
+    plan: &crate::decode_groups::DecodePlan,
+    vad_source: &str,
+    hints: &DecodeHints,
+) -> bool {
+    let least = if plan_says_all(vad_source, hints) {
+        1
+    } else {
+        MIN_MEETING_CHUNKS
+    };
+    plan.chunk_count() >= least
+}
+
+/// The transcript when the groups of the plan give no text.
+pub(crate) fn transcribe_without_plan(
+    audio_path: &Path,
+    config: &Config,
+    hints: &DecodeHints,
+    vad_source: &str,
+) -> Result<TranscribeResult, TranscribeError> {
+    if plan_says_all(vad_source, hints) {
+        return Err(TranscribeError::EmptyTranscript(
+            config.transcription.min_words,
+        ));
+    }
+    transcribe_dispatch(audio_path, config, hints)
+}
 
 /// The meeting path after decode. `samples` are `audio_path`'s canonical
 /// 16 kHz mono samples; the whole-file fallbacks still read `audio_path`.
@@ -1772,8 +1809,8 @@ pub(crate) fn transcribe_meeting_samples_with_plan(
         return transcribe_dispatch(audio_path, config, hints);
     }
 
-    if plan.chunk_count() < MIN_MEETING_CHUNKS {
-        return transcribe_dispatch(audio_path, config, hints);
+    if !has_enough_chunks(&plan, vad_source, hints) {
+        return transcribe_without_plan(audio_path, config, hints, vad_source);
     }
 
     // Per-chunk subprocess dispatch needs an exact anonymous-audio capability.
@@ -1808,7 +1845,7 @@ pub(crate) fn transcribe_meeting_samples_with_plan(
         }
     }
 
-    transcribe_dispatch(audio_path, config, hints)
+    transcribe_without_plan(audio_path, config, hints, vad_source)
 }
 
 /// Whisper transcription path (existing behavior).
