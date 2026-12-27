@@ -303,6 +303,11 @@ pub struct TranscriptionConfig {
     /// set. Default: true. Set false for calls that change language: each
     /// group then gets its own language.
     pub lock_detected_language: bool,
+    /// Write `identity.name` when a line of a meeting or memo starts with "This is
+    /// ..." and a name form of the user, or a name that is almost theirs. It does
+    /// not know who speaks the line. Default: true. Set false to keep each line as
+    /// it was said.
+    pub correct_own_name: bool,
     /// Silero VAD model name (resolved under model_path, e.g. "silero-v6.2.0" -> ggml-silero-v6.2.0.bin).
     /// Set to empty string to disable VAD (falls back to energy-based silence stripping).
     pub vad_model: String,
@@ -1908,6 +1913,7 @@ impl Default for TranscriptionConfig {
             cross_source_echo_suppression: true,
             language: None,
             lock_detected_language: true,
+            correct_own_name: true,
             vad_model: "silero-v6.2.0".into(),
             vad_engine: "whisper-silero".into(),
             noise_reduction: true,

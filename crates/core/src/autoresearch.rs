@@ -1072,7 +1072,10 @@ fn transcribe_case(
             .map_err(MinutesError::from),
     }?;
 
-    if case.content_type == ContentType::Meeting && !hints.is_empty() {
+    if config.transcription.correct_own_name
+        && case.content_type == ContentType::Meeting
+        && !hints.is_empty()
+    {
         result.text = normalize_transcript_for_self_name_participant(
             &result.text,
             &case.attendees,

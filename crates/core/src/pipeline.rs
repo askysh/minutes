@@ -5341,7 +5341,7 @@ fn transcribe_to_artifact_with_authority(
     drop(prepared_input);
     let (result, spelling_corrections) = apply_vocabulary_spellings(result, vocabulary.as_ref());
     let transcript_segments = result.segments;
-    let transcript = if matches!(content_type, ContentType::Meeting | ContentType::Memo) {
+    let transcript = if corrects_own_name(content_type, config) {
         normalize_transcript_for_self_name_participant(&result.text, &attendees, &config.identity)
     } else {
         result.text
@@ -5486,7 +5486,7 @@ fn write_transcript_artifact_with_authority(
         .as_ref()
         .map(|event| event.attendees.clone())
         .unwrap_or_default();
-    let transcript = if matches!(content_type, ContentType::Meeting | ContentType::Memo) {
+    let transcript = if corrects_own_name(content_type, config) {
         normalize_transcript_for_self_name_participant(&transcript, &attendees, &config.identity)
     } else {
         transcript
@@ -6540,7 +6540,7 @@ where
     let (result, spelling_corrections) = apply_vocabulary_spellings(result, vocabulary.as_ref());
     let transcript_segments = result.segments;
     let transcribe_ms = step_start.elapsed().as_millis() as u64;
-    let transcript = if matches!(content_type, ContentType::Meeting | ContentType::Memo) {
+    let transcript = if corrects_own_name(content_type, config) {
         normalize_transcript_for_self_name_participant(
             &result.text,
             &calendar_attendees,
@@ -8503,6 +8503,11 @@ fn normalize_self_name_refs_in_transcript(
     } else {
         out.join("\n")
     }
+}
+
+fn corrects_own_name(content_type: ContentType, config: &Config) -> bool {
+    config.transcription.correct_own_name
+        && matches!(content_type, ContentType::Meeting | ContentType::Memo)
 }
 
 pub(crate) fn normalize_transcript_for_self_name_participant(
@@ -14168,6 +14173,17 @@ exit 1
             normalized.contains("This is Mat testing the solo path."),
             "{normalized}"
         );
+    }
+
+    #[test]
+    fn a_host_can_keep_the_spoken_name() {
+        let mut config = Config::default();
+        assert!(corrects_own_name(ContentType::Meeting, &config));
+        assert!(corrects_own_name(ContentType::Memo, &config));
+        assert!(!corrects_own_name(ContentType::Dictation, &config));
+        config.transcription.correct_own_name = false;
+        assert!(!corrects_own_name(ContentType::Meeting, &config));
+        assert!(!corrects_own_name(ContentType::Memo, &config));
     }
 
     #[test]
