@@ -2867,18 +2867,59 @@ fn transcribe_whisper_samples_on_clock(
 #[cfg(feature = "whisper")]
 const WHISPER_PROGRESS_STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
+/// The most that one pause between two looks at the stall clock can add to it.
+///
+/// Whisper asks the abort callback after each graph node on the CPU and after
+/// each encode and decode step on a GPU, so a running pass looks often. A
+/// computer that sleeps does not look at all, but `Instant` goes on during
+/// sleep on Windows. Without this limit, a laptop that slept for longer than
+/// [`WHISPER_PROGRESS_STALL_LIMIT`] lost its pass at the first look after it
+/// woke up.
+#[cfg(feature = "whisper")]
+const WHISPER_STALL_MAX_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Time without decoding progress, counted only while the pass runs.
+#[cfg(feature = "whisper")]
+#[derive(Default)]
+struct WhisperStallClock {
+    last_look_ms: std::sync::atomic::AtomicU64,
+    stalled_ms: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "whisper")]
+impl WhisperStallClock {
+    /// A decode window is done at `now`, measured from the start of the pass.
+    fn progress(&self, now: std::time::Duration) {
+        use std::sync::atomic::Ordering;
+        self.last_look_ms
+            .store(now.as_millis() as u64, Ordering::Relaxed);
+        self.stalled_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// The time without progress at `now`.
+    fn look(&self, now: std::time::Duration) -> std::time::Duration {
+        use std::sync::atomic::Ordering;
+        let now_ms = now.as_millis() as u64;
+        let pause = now_ms
+            .saturating_sub(self.last_look_ms.swap(now_ms, Ordering::Relaxed))
+            .min(WHISPER_STALL_MAX_PAUSE.as_millis() as u64);
+        let stalled = self.stalled_ms.fetch_add(pause, Ordering::Relaxed) + pause;
+        std::time::Duration::from_millis(stalled)
+    }
+}
+
 /// Stall detector for a batch whisper pass.
 ///
-/// The progress callback stamps the elapsed time on every completed decode
-/// window; the abort callback aborts once that stamp is older than
+/// The progress callback resets the stall clock on every completed decode
+/// window; the abort callback aborts once the clock reaches
 /// [`WHISPER_PROGRESS_STALL_LIMIT`]. Both callbacks read shared atomics, so
 /// the watchdog itself lives on the caller's stack for the duration of
 /// `WhisperState::full` (required by `set_abort_callback`).
 #[cfg(feature = "whisper")]
 struct WhisperWatchdog {
     started: std::time::Instant,
-    last_progress_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    warned: std::sync::atomic::AtomicBool,
+    clock: std::sync::Arc<WhisperStallClock>,
+    aborted: std::sync::atomic::AtomicBool,
 }
 
 /// The half of the watchdog handed to whisper's progress callback, which
@@ -2886,16 +2927,13 @@ struct WhisperWatchdog {
 #[cfg(feature = "whisper")]
 struct WhisperProgressMarker {
     started: std::time::Instant,
-    last_progress_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    clock: std::sync::Arc<WhisperStallClock>,
 }
 
 #[cfg(feature = "whisper")]
 impl WhisperProgressMarker {
     fn mark(&self) {
-        self.last_progress_ms.store(
-            self.started.elapsed().as_millis() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.clock.progress(self.started.elapsed());
     }
 }
 
@@ -2904,15 +2942,15 @@ impl WhisperWatchdog {
     fn start() -> Self {
         Self {
             started: std::time::Instant::now(),
-            last_progress_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            warned: std::sync::atomic::AtomicBool::new(false),
+            clock: std::sync::Arc::default(),
+            aborted: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     fn progress_marker(&self) -> WhisperProgressMarker {
         WhisperProgressMarker {
             started: self.started,
-            last_progress_ms: std::sync::Arc::clone(&self.last_progress_ms),
+            clock: std::sync::Arc::clone(&self.clock),
         }
     }
 
@@ -2920,19 +2958,25 @@ impl WhisperWatchdog {
         self.started.elapsed()
     }
 
-    fn since_progress(&self) -> std::time::Duration {
-        let last = std::time::Duration::from_millis(
-            self.last_progress_ms
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
-        self.elapsed().saturating_sub(last)
+    /// True after this watchdog stopped the pass. Whisper then returns the same
+    /// error code as for any other failed encode or decode.
+    fn aborted(&self) -> bool {
+        self.aborted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Polled by ggml from whisper's compute threads; `true` aborts the pass.
     fn should_abort(&self) -> bool {
-        let stalled = whisper_pass_stalled(self.since_progress(), WHISPER_PROGRESS_STALL_LIMIT);
-        if stalled && !self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            let running_secs = self.elapsed().as_secs();
+        self.should_abort_at(self.elapsed())
+    }
+
+    fn should_abort_at(&self, now: std::time::Duration) -> bool {
+        let stalled = whisper_pass_stalled(self.clock.look(now), WHISPER_PROGRESS_STALL_LIMIT);
+        if stalled
+            && !self
+                .aborted
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let running_secs = now.as_secs();
             tracing::warn!(
                 stall_limit_secs = WHISPER_PROGRESS_STALL_LIMIT.as_secs(),
                 running_secs,
@@ -3099,8 +3143,7 @@ fn transcribe_with_whisper(
         serde_json::json!({"stall_limit_secs": WHISPER_PROGRESS_STALL_LIMIT.as_secs()}),
     );
     state.full(params, decode_samples).map_err(|e| {
-        let msg = format!("{}", e);
-        if msg.contains("abort") {
+        if watchdog.aborted() {
             TranscribeError::TranscriptionFailed(format!(
                 "transcription stalled: whisper made no decoding progress for {}s \
                      (audio was {:.0}s, pass ran for {:.0}s). \
@@ -3110,7 +3153,7 @@ fn transcribe_with_whisper(
                 watchdog.elapsed().as_secs_f64()
             ))
         } else {
-            TranscribeError::TranscriptionFailed(msg)
+            TranscribeError::TranscriptionFailed(e.to_string())
         }
     })?;
     crate::process_trace::stage("whisper.full.done");
@@ -5808,20 +5851,38 @@ mod tests {
         assert!(whisper_pass_stalled(limit * 3, limit));
     }
 
+    /// Looks once a second, as a running pass does at least, from `from` to `to`.
+    #[cfg(feature = "whisper")]
+    fn poll(watchdog: &WhisperWatchdog, from: u64, to: u64) -> bool {
+        (from..=to).any(|secs| watchdog.should_abort_at(std::time::Duration::from_secs(secs)))
+    }
+
     #[cfg(feature = "whisper")]
     #[test]
     fn watchdog_measures_from_the_last_progress_mark_not_the_start() {
+        let limit = WHISPER_PROGRESS_STALL_LIMIT.as_secs();
         let watchdog = WhisperWatchdog::start();
-        assert!(!watchdog.should_abort(), "a fresh pass is not stalled");
+        assert!(!poll(&watchdog, 0, limit - 1), "a slow pass is not stalled");
+        watchdog
+            .clock
+            .progress(std::time::Duration::from_secs(limit - 1));
+        assert!(!poll(&watchdog, limit, 2 * limit - 2));
+        assert!(!watchdog.aborted());
+        assert!(poll(&watchdog, 2 * limit - 1, 2 * limit - 1));
+        assert!(watchdog.aborted());
+    }
 
-        // A progress mark moves the reference point forward: the stall clock
-        // restarts at the mark rather than at the beginning of the pass.
-        let marker = watchdog.progress_marker();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        marker.mark();
-        assert!(watchdog.since_progress() < watchdog.elapsed());
-        assert!(watchdog.since_progress() < std::time::Duration::from_millis(20));
-        assert!(!watchdog.should_abort());
+    #[cfg(feature = "whisper")]
+    #[test]
+    fn a_pass_survives_a_night_of_sleep() {
+        let limit = WHISPER_PROGRESS_STALL_LIMIT.as_secs();
+        let watchdog = WhisperWatchdog::start();
+        assert!(!poll(&watchdog, 0, 60));
+        // `Instant` counts the nine hours on Windows. Nobody looked in between.
+        let woke = 60 + 9 * 3600;
+        assert!(!poll(&watchdog, woke, woke + 60), "sleep is not a stall");
+        // A real stall after that still ends the pass.
+        assert!(poll(&watchdog, woke + 61, woke + limit));
     }
 
     #[cfg(feature = "parakeet")]
